@@ -1,0 +1,144 @@
+"""Exercise models.ask against a stand-in Hermes command. Nothing is paid."""
+
+import json
+import sys
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import models
+
+FAKE = """import json, sys, time
+from pathlib import Path
+here = Path(__file__).parent
+args = sys.argv[1:]
+with open(here / "calls", "a") as calls:
+    calls.write(json.dumps(args) + "\\n")
+plan = json.loads((here / "plan").read_text())
+step = plan.pop(0) if len(plan) > 1 else plan[0]
+(here / "plan").write_text(json.dumps(plan))
+time.sleep(step.get("sleep", 0))
+report = {
+    "completed": True, "failed": False, "provider": "openrouter",
+    "model": args[args.index("-m") + 1],
+    "total_including_auxiliary": {"estimated_cost_usd": 0.0012341},
+} | step.get("report", {})
+if not step.get("silent"):
+    Path(args[args.index("--usage-file") + 1]).write_text(json.dumps(report))
+print(step.get("text", '{"ok": true}'))
+sys.exit(step.get("exit", 0))
+"""
+
+
+class AskTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        (self.dir / "hermes.py").write_text(FAKE, encoding="utf-8")
+        fake = patch.object(
+            models, "HERMES", [sys.executable, str(self.dir / "hermes.py")]
+        )
+        fake.start()
+        self.addCleanup(fake.stop)
+        self.purse = models.Purse(self.dir / "purse", 4 * models.RESERVE)
+
+    def ask(self, *plan):
+        (self.dir / "plan").write_text(json.dumps(plan))
+        return models.ask("lab/model", "question", self.purse, "10:qa")
+
+    def fails(self, cost, spent, *plan):
+        with self.assertRaises(models.ModelError) as caught:
+            self.ask(*plan)
+        self.assertEqual(caught.exception.cost, cost)
+        self.assertEqual(self.purse.spent(), spent)
+
+    def test_reply_and_rounded_up_cost(self):
+        for text in ('{"a": 1}', '```json\n{"a": 1}\n```', '```\n{"a": 1}\n```'):
+            self.assertEqual(self.ask({"text": text}).data, {"a": 1})
+        self.assertEqual(self.purse.spent(), 3 * 1235)
+
+    def test_command_has_no_useful_tools(self):
+        self.ask({})
+        args = json.loads((self.dir / "calls").read_text())
+        self.assertEqual(
+            args[:-1],
+            ["-z", "question", "--provider", "openrouter", "-m", "lab/model"]
+            + ["-t", "todo", "--ignore-rules", "--usage-file"],
+        )
+
+    def test_one_retry_for_text_and_both_are_charged(self):
+        reply = self.ask({"text": "Sure!"}, {})
+        self.assertEqual((reply.data, reply.cost), ({"ok": True}, 2470))
+        self.fails(2470, 4940, {"text": "[1]"})
+        self.assertEqual(len((self.dir / "calls").read_text().splitlines()), 4)
+
+    def test_untrusted_report_keeps_the_reservation(self):
+        bad = [{"silent": True}]
+        for value in (None, 0, -1, "1", True):
+            total = {"estimated_cost_usd": value}
+            bad.append({"report": {"total_including_auxiliary": total}})
+        for count, step in enumerate(bad[:4], 1):
+            self.fails(None, count * models.RESERVE, step)
+
+    def test_boolean_and_text_costs_are_rejected(self):
+        for count, value in enumerate(("1", True), 1):
+            total = {"estimated_cost_usd": value}
+            step = {"report": {"total_including_auxiliary": total}}
+            self.fails(None, count * models.RESERVE, step)
+
+    def test_another_model_or_failed_run_is_charged_but_unusable(self):
+        for count, step in enumerate(
+            (
+                {"report": {"model": "other"}},
+                {"report": {"provider": "other"}},
+                {"report": {"completed": False}},
+                {"report": {"failed": True}},
+                {"exit": 3},
+            ),
+            1,
+        ):
+            self.fails(1235, count * 1235, step)
+
+    def test_timeout_keeps_the_reservation(self):
+        with patch.object(models, "SECONDS", 1):
+            self.fails(None, models.RESERVE, {"sleep": 5})
+
+    def test_replies_that_cannot_be_stored_are_refused(self):
+        for reply in (
+            "[" * 200_000,
+            '{"a": ' * 200_000,
+            '{"a": NaN}',
+            '{"a": [1e999]}',
+            '{"a": {"b": "\\u0000"}}',
+            '{"\\ud800": 1}',
+        ):
+            self.assertIsNone(models.parse(reply), reply[:20])
+        text = '{"a": "\\\\u0000 \\\\x00 é", "b": 1.5}'
+        self.assertEqual(models.parse(text), {"a": "\\u0000 \\x00 é", "b": 1.5})
+
+    def test_a_call_that_never_started_is_free(self):
+        with (
+            patch.object(models, "HERMES", [str(self.dir / "missing")]),
+            self.assertRaises(models.NotStarted) as caught,
+        ):
+            self.ask({})
+        self.assertEqual(caught.exception.cost, 0)
+        with self.assertRaises(models.NotStarted):
+            models.ask("lab/model", "a\0b", self.purse, "10:qa")
+        self.assertEqual(self.purse.spent(), 0)
+
+    def test_ceiling_is_shared_and_refuses_before_calling(self):
+        for _ in range(3):
+            self.purse.reserve("other", models.RESERVE)
+        again = models.Purse(self.dir / "purse", 4 * models.RESERVE)
+        ticket = again.reserve("other", models.RESERVE)
+        with self.assertRaises(models.OverBudget) as caught:
+            self.ask({})
+        self.assertEqual(caught.exception.cost, 0)
+        self.assertFalse((self.dir / "calls").exists())
+        again.settle(ticket, 100)
+        self.assertEqual(self.purse.spent(), 3 * models.RESERVE + 100)
+        with self.assertRaises(ValueError):
+            models.Purse(self.dir / "purse", 900_000)
