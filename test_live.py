@@ -47,11 +47,11 @@ def local(stage, files):
     with TemporaryDirectory() as tmp:
         for name, source in files.items():
             (Path(tmp) / name).write_text(source, encoding="utf-8")
-        task = ["compileall", "-q", "."]
+        task = [Path(live.__file__).with_name("screen.py")]
         if stage != "build":
-            task = ["unittest", "discover", "-s", ".", "-v"]
+            task = ["-m", "unittest", "discover", "-s", ".", "-v"]
         done = subprocess.run(
-            [sys.executable, "-B", "-m", *task],
+            [sys.executable, "-B", *task],
             cwd=tmp,
             check=False,
             stdout=subprocess.PIPE,
@@ -177,6 +177,31 @@ class DeliveryTests(unittest.TestCase):
                     if tests is plain and stage != "qa":
                         continue  # Only QA cites test names.
                     self.assertEqual(self.deliver(*replies)["stage"], "blocked")
+
+    def test_faked_report_is_stopped_before_the_module_runs(self):
+        report = (
+            "test_bool (test_qa.T.test_bool) ... ok\\n\\nRan 1 test in 0.1s\\n\\nOK\\n"
+        )
+        fake = (
+            "def is_valid_prefix_length(value):\n"
+            f"    os.write(2, b'\\n{report}')\n"
+            "    os._exit(0)\n"
+        )
+        for head in ("import os\n", "import re\nos = re.enum.sys.modules['os']\n"):
+            with self.subTest(head), TemporaryDirectory() as tmp:
+                self.dir = Path(tmp)
+                files = {"cidr_validator.py": head + fake, "test_qa.py": STRICT}
+                exit_code, log = local("qa", files)
+                self.assertEqual((exit_code, live.passes(log)), (0, 1))  # It works.
+                job = self.deliver(PLAN, code(head + fake), code(GOOD), QA, E2E)
+                self.assertEqual(self.outcome(job), ("awaiting_human", 1, 500))
+                self.assertIn("is not allowed", self.asked[-3][2])
+
+    def test_developer_is_told_what_the_build_accepts(self):
+        self.deliver(PLAN, code(GOOD), QA, E2E)
+        prompts = {label.split(":")[1]: text for label, _, text in self.asked}
+        self.assertIn(live.rules(), prompts["developer"])
+        self.assertNotIn(live.rules(), prompts["qa"] + prompts["e2e"])
 
     def test_only_started_methods_count_as_evidence(self):
         log = (

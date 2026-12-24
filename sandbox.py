@@ -5,6 +5,7 @@ import re
 import subprocess
 import threading
 import uuid
+from pathlib import Path
 
 DOCKER = ["docker", "--context", "rootless"]
 SECONDS = 45
@@ -14,8 +15,10 @@ BOOT = """import json, pathlib, sys, os
 files=json.load(sys.stdin)
 for name,source in files.items():
     pathlib.Path(name).write_text(source,encoding='utf-8')
-os.execv(sys.executable,[sys.executable,'-IB','-m',*sys.argv[1:]])
+os.execv(sys.executable,[sys.executable,'-IB',*sys.argv[1:]])
 """
+# The build compiles every file and checks the module. It never runs candidate code.
+SCREEN = Path(__file__).with_name("screen.py").read_text(encoding="utf-8")
 
 
 class RunnerError(RuntimeError):
@@ -30,9 +33,9 @@ def command(role, image, name):
     if role not in ("architect", "developer", "build", "tests", "qa", "e2e"):
         raise ValueError("Not a supported stage")
     task = (
-        ["compileall", "-q", "."]
+        ["-c", SCREEN]
         if role == "build"
-        else ["unittest", "discover", "-s", ".", "-v"]
+        else ["-m", "unittest", "discover", "-s", ".", "-v"]
     )
     return DOCKER + [
         "run",

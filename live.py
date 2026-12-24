@@ -13,6 +13,7 @@ from pathlib import Path
 
 from models import RESERVE, ModelError, Purse, ask
 from sandbox import STOPPED, RunnerError, run
+from screen import rules
 from tasks import TASKS
 from workflow import Blocked, Controller, Revision, failed, text
 
@@ -115,6 +116,8 @@ def prompt(role, task, job, files):
     parts = [RULES, ROLES[role].replace("MODULE", module)]
     parts[1] = parts[1].replace("SILENCE", SILENCE)
     parts.append(f"<requirement>\n{task['spec']}</requirement>")
+    if role == "developer":
+        parts.append(rules())
     plans = [e["data"] for e in job["history"] if e["role"] == "architect"]
     if role == "developer" and plans:
         plan = {k: plans[-1].get(k) for k in ("goal", "interfaces", "steps")}
@@ -222,10 +225,11 @@ def judge(role, task, job, reply, files, runner):
 class Store:
     """Candidates on disk, named by their digest so a restart finds the same code."""
 
-    def __init__(self, directory, issue, spec):
+    def __init__(self, directory, issue, spec, base=BASE):
         self.directory = directory / "candidates"
         self.directory.mkdir(exist_ok=True)
-        self.issue, self.spec = issue, hashlib.sha256(spec.encode()).hexdigest()
+        self.issue, self.base = issue, base
+        self.spec = hashlib.sha256(spec.encode()).hexdigest()
 
     @staticmethod
     def digest(files):
@@ -236,7 +240,7 @@ class Store:
         name = self.digest(files)
         path = self.directory / f"{name}.json"
         path.write_text(json.dumps(files, sort_keys=True), encoding="utf-8")
-        return Revision(self.issue, self.spec, BASE, name)
+        return Revision(self.issue, self.spec, self.base, name)
 
     def load(self, revision):
         path = self.directory / f"{revision.candidate}.json"
@@ -246,13 +250,15 @@ class Store:
         return files
 
 
-def deliver(issue, directory, purse, runner, *, models=MODELS, ask=ask):
-    task = TASKS[issue]
-    store = Store(directory, issue, task["spec"])
+def deliver(
+    issue, directory, purse, runner, *, task=None, base=BASE, models=MODELS, ask=ask
+):
+    task = task or TASKS[issue]
+    store = Store(directory, issue, task["spec"], base)
     current = store.save({f"{task['module']}.py": "raise NotImplementedError\n"})
 
     def live():
-        # Local authority only. A GitHub adapter must replace this before publishing.
+        # Local authority only. The publisher checks the issue again on GitHub.
         return current
 
     with closing(Controller(directory / "jobs.sqlite", live)) as flow:
