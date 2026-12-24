@@ -1,0 +1,167 @@
+"""Bounded model calls through the Hermes CLI. This code never sees the API key."""
+
+import json
+import math
+import sqlite3
+import subprocess
+import time
+import uuid
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+HERMES = ["hermes"]
+SECONDS = 480
+RESERVE = 100_000  # Micro-USD per call. Covers SECONDS of output at flash prices.
+ATTEMPTS = 2  # One retry, only when the reply is not a JSON object.
+
+
+class ModelError(RuntimeError):
+    """No usable reply. A cost of None means the charge is unknown."""
+
+    def __init__(self, reason, cost):
+        super().__init__(reason)
+        self.cost = cost
+
+
+class NotStarted(ModelError):
+    """The call never reached a model, so nothing was spent on it."""
+
+
+class OverBudget(NotStarted):
+    """The shared ceiling refused the call."""
+
+
+@dataclass(frozen=True)
+class Reply:
+    data: dict
+    cost: int
+    seconds: float
+
+
+class Purse:
+    """One ceiling in micro-USD shared by every issue, process and retry."""
+
+    def __init__(self, path, cap):
+        self.path = path
+        with closing(self._open()) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS cap (id INTEGER PRIMARY KEY, cap)")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS calls"
+                " (id TEXT PRIMARY KEY, label TEXT, reserve INTEGER, cost INTEGER)"
+            )
+            db.execute("INSERT OR IGNORE INTO cap VALUES (1, ?)", (cap,))
+            if db.execute("SELECT cap FROM cap").fetchone()[0] != cap:
+                raise ValueError("This ledger has a different ceiling")
+
+    def _open(self):
+        return sqlite3.connect(self.path, timeout=30, isolation_level=None)
+
+    def spent(self):
+        """Unknown charges count at their full reservation."""
+        with closing(self._open()) as db:
+            return self._total(db)
+
+    @staticmethod
+    def _total(db):
+        query = "SELECT COALESCE(SUM(COALESCE(cost, reserve)), 0) FROM calls"
+        return db.execute(query).fetchone()[0]
+
+    def reserve(self, label, amount):
+        ticket = uuid.uuid4().hex
+        with closing(self._open()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            cap = db.execute("SELECT cap FROM cap").fetchone()[0]
+            if self._total(db) + amount > cap:
+                db.execute("ROLLBACK")
+                raise OverBudget("shared ceiling reached", 0)
+            db.execute(
+                "INSERT INTO calls VALUES (?, ?, ?, NULL)", (ticket, label, amount)
+            )
+            db.execute("COMMIT")
+        return ticket
+
+    def settle(self, ticket, cost):
+        with closing(self._open()) as db:
+            db.execute("UPDATE calls SET cost=? WHERE id=?", (cost, ticket))
+
+
+def charge(usage, model):
+    """Read the cost of one finished call, or raise if it cannot be trusted."""
+    try:
+        report = json.loads(usage.read_text(encoding="utf-8"))
+        dollars = report["total_including_auxiliary"]["estimated_cost_usd"]
+        if type(dollars) not in (int, float) or not 0 < dollars < math.inf:
+            raise ValueError
+        done = report["completed"] is True and report["failed"] is False
+        same = (report["provider"], report["model"]) == ("openrouter", model)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise ModelError("no usable cost report", None) from error
+    return math.ceil(dollars * 1_000_000), done and same
+
+
+def storable(value):
+    """Reject what cannot be saved, sent in a later prompt or written to a file."""
+    if isinstance(value, str):
+        return "\0" not in value and not any("\ud800" <= c <= "\udfff" for c in value)
+    if isinstance(value, dict):
+        return all(storable(k) and storable(v) for k, v in value.items())
+    if isinstance(value, list):
+        return all(map(storable, value))
+    return not isinstance(value, float) or math.isfinite(value)
+
+
+def parse(reply):
+    reply = reply.strip()
+    if reply.startswith("```") and reply.endswith("```"):
+        reply = reply[3:-3].removeprefix("json")
+    try:
+        data = json.loads(reply, strict=False)
+        return data if isinstance(data, dict) and storable(data) else None
+    except (ValueError, RecursionError):
+        return None
+
+
+def once(model, prompt, purse, label):
+    ticket = purse.reserve(label, RESERVE)
+    with TemporaryDirectory() as empty:
+        usage = Path(empty) / "usage.json"
+        options = ["--provider", "openrouter", "-m", model, "-t", "todo"]
+        options += ["--ignore-rules", "--usage-file", str(usage)]
+        try:
+            result = subprocess.run(
+                HERMES + ["-z", prompt] + options,
+                cwd=empty,
+                timeout=SECONDS,
+                check=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+        except subprocess.TimeoutExpired as error:
+            # The gateway may finish the turn anyway, so keep the reservation.
+            raise ModelError("the call timed out", None) from error
+        except (OSError, ValueError) as error:
+            purse.settle(ticket, 0)
+            raise NotStarted(f"Hermes did not start: {error}", 0) from error
+        cost, usable = charge(usage, model)
+    purse.settle(ticket, cost)
+    if not usable or result.returncode:
+        raise ModelError("the call did not complete as requested", cost)
+    return parse(result.stdout.decode(errors="replace")), cost
+
+
+def ask(model, prompt, purse, label):
+    """Return one JSON object. Every attempt is charged to the purse."""
+    began, total = time.monotonic(), 0
+    for _ in range(ATTEMPTS):
+        try:
+            data, cost = once(model, prompt, purse, label)
+        except ModelError as error:
+            error.cost = None if error.cost is None else total + error.cost
+            raise
+        total += cost
+        if data is not None:
+            return Reply(data, total, time.monotonic() - began)
+    raise ModelError("the reply was not a JSON object", total)

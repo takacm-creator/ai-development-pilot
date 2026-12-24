@@ -216,13 +216,9 @@ class Controller:
             if active["role"] == "developer":
                 job["revision"]["candidate"] = rev.candidate
             require(asdict(rev) == job["revision"], "wrong revision")
-            require(
-                active["role"] != "developer"
-                or not any(
-                    failed(entry) and entry["revision"] == asdict(rev)
-                    for entry in job["history"]
-                ),
-                "candidate already failed",
+            repeated = any(
+                failed(entry) and entry["revision"] == asdict(rev)
+                for entry in job["history"]
             )
             job["history"].append(
                 dict(**active, data=data, revision=asdict(rev), cost=cost)
@@ -233,6 +229,8 @@ class Controller:
             target = "blocked"
             if self.clock() < job["deadline"] and cost <= active["reserve"]:
                 target = route(job, data)
+            # An unusable developer result still records its cost and blocks.
+            require(target != "build" or not repeated, "candidate already failed")
             if target == "architect" or (
                 target == "developer" and active["role"] != "architect"
             ):
