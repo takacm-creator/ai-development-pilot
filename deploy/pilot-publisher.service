@@ -1,0 +1,26 @@
+[Unit]
+Description=Exchange pilot jobs and pull requests with GitHub
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=pilot-publisher
+Group=pilot-publisher
+LoadCredential=app.pem:/etc/pilot-publisher/app.pem
+StateDirectory=pilot-publisher
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 -I -B /opt/pilot-publisher/publisher.py %d/app.pem /srv/pilot /var/lib/pilot-publisher
+TimeoutStartSec=300
+UMask=0027
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=/srv/pilot/inbox
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=yes

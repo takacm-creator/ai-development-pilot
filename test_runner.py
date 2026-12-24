@@ -129,8 +129,8 @@ class RunnerTests(unittest.TestCase):
 class CommandTests(unittest.TestCase):
     def test_exact_command(self):
         for role, task in (
-            ("build", ["compileall", "-q", "."]),
-            ("tests", ["unittest", "discover", "-s", ".", "-v"]),
+            ("build", ["-c", sandbox.SCREEN]),
+            ("tests", ["-m", "unittest", "discover", "-s", ".", "-v"]),
         ):
             self.assertEqual(
                 sandbox.command(role, IMAGE, "pilot-1"),

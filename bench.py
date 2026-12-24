@@ -62,6 +62,9 @@ class Trial:
         data, files = live.developer(TASKS[issue], reply, self.runner)
         if not files:
             return {"unusable": 1, "note": data["error"]}
+        code, log = self.runner("build", files)
+        if code:
+            return {"right": 0, "note": f"build fails: {log[-600:]}"}
         module = f"{TASKS[issue]['module']}.py"
         checks = {module: files[module], "test_hidden.py": HIDDEN[issue]}
         code, log = self.runner("tests", files)

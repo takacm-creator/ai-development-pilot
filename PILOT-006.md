@@ -28,7 +28,30 @@ python3 -B live.py "$image" ~/pilot-state/run1 ~/pilot-state/purse.sqlite 3
 - A verdict comes from executing tests, not from a model's opinion. Every test must finish as `ok`: a skipped test or an expected failure is not evidence. QA must map each criterion to methods that unittest reported as `ok`, so a criterion that no test can prove blocks the job. E2E sees the requirement but not the plan or the code.
 - Reviewer tests that do not load or run, or whose class or module setup fails, block the job. They are never counted as a pass or as a code defect. A hang, a kill for example at the memory limit, or a missing function that the tests import from the module does count as a defect. So does a reviewer test that runs but asserts something wrong, which can use up a correction.
 - Use one `purse.sqlite` for all of PILOT-006. It refuses a call before it could pass the shared ceiling, and counts a timeout or missing cost report at the full reservation. The ledger stores its ceiling and rejects a different `CAP`, so raising the limit takes the owner's decision and a deliberate change to both. A call that never started is free. Hermes runs these calls through its gateway, so a timed-out call may still finish and cost more than its reservation. Costs are Hermes estimates from list prices, not invoices. For both reasons, keep a spending limit on the OpenRouter key too.
-- Candidate code could print a fake test summary. QA reads the code, but the runner alone does not detect this.
+- The build stage reads the module without running it (`screen.py`). Only listed imports are accepted, and the usual ways to reach the interpreter, the test runner or its output are refused, so generated code cannot simply print a passing report. A refusal is a normal build failure and uses a correction. This raises the bar; it is not proof against a determined attacker. The developer's own test file is not checked this way, so only QA and E2E results count as independent evidence. A module could also return objects that claim to equal everything; QA reads the code, but nothing else detects that.
+
+## From issue to pull request
+
+Two programs exchange files in `/srv/pilot` and run under separate accounts:
+
+| | `publisher.py` | `worker.py` |
+|---|---|---|
+| Account | `pilot-publisher` | `hermes` |
+| GitHub App key | yes, handed over by systemd | cannot read it |
+| AI models and Docker | no | yes |
+| Writes | `inbox` | `outbox` |
+
+1. The owner writes an issue with exactly one line `Module: name` and adds the label `ai-ready`. The issue, every edit of its text or title, and the label must all come from the owner's account.
+2. The publisher saves the requirement and the current `main` commit to the inbox.
+3. The worker runs one job at a time through the four roles. Only a job that ends at `awaiting_human` reaches the outbox. A blocked job stays in `~/pilot-state/jobs/<job>/blocked.txt` and is not repeated. Nothing on GitHub shows this yet. To allow another attempt, change the issue text, for example by adding a sentence. That starts a new job with its own limit of US$0.40, still within the total.
+4. The publisher checks the result against its own copy of the job, checks the issue again on GitHub and opens a pull request that adds exactly two new files. It never changes an existing file and has no merge action. The ruleset on `main` enforces that separately.
+5. The owner reads the code, approves and merges, which closes the issue.
+
+Changing the text of a labelled issue starts a new job. When an issue is closed, changed or loses its label, the publisher sets the old job aside as `.withdrawn`, so a job that has not started will not run. A job that is already running finishes, but its result is not published. Reopening an issue continues a job that was set aside. If that job already led to a pull request, only a changed text starts new work. Two open issues cannot use the same module name; the second is refused. The publisher trusts the `hermes` account to report the gates honestly; it does not run the tests again. Anyone who controls that account could therefore open a misleading pull request, but could not merge it.
+
+`deploy/install.sh` sets up the publisher. The owner runs it with sudo from a clean checkout of `main` that `hermes` cannot change, for example in the home directory of `aiadmin`. It stops if `hermes` can change the checkout or read the key.
+
+The worker runs from its own checkout in `~/pilot-worker` as a user service of `hermes`. Setup: write `IMAGE` (the pinned image digest) and `PATH` (including the directory of the `hermes` command) to `~/.config/pilot-worker.env`, copy the two `deploy/pilot-worker.*` files to `~/.config/systemd/user/`, and enable `pilot-worker.timer`. The account needs lingering enabled, so that its services run without a login.
 
 ## Model comparison
 
@@ -78,4 +101,4 @@ Both finished candidates also passed the hidden tests. In the last run all three
 
 Keep the SQLite database outside worktrees. A trusted adapter must supply a fresh authorized issue number, spec digest, base SHA and candidate SHA for each transition. The read-only inbox is not authority. The controller serializes claims and keeps incomplete work reserved after restart rather than replaying it. After checking what really happened, an operator can call `Controller.reconcile(issue, revision, note=...)` for a stuck, stale or blocked job. It charges any open reservation in full, keeps spend, corrections and history, and restarts at the architect. Never expose it to a role. A revision that failed a gate cannot be submitted again. A hung or flooding candidate counts as a failure; a Docker fault blocks the job without using a correction. Costs use integer micro-USD per issue. A reservation must cover the full possible charge before calling a model; provider-side limits are still necessary. Do not start a new ledger to retry a failed job.
 
-Before live use: connect the trusted GitHub adapters, bind actual runner attestations to commits, and verify disconnected operation and repository-level owner-only merging. The existing approval rule alone does not prevent a bot merging after approval.
+Verified on 24 December 2026: a job started and finished on the VPS while the owner's computer was shut down, and the ruleset on `main` blocks a merge until the owner bypasses it. Still open: binding runner attestations to commits.
