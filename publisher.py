@@ -305,7 +305,7 @@ Written and reviewed by AI. Adds `{job["module"]}.py` and its tests; no other fi
 | Corrections used | {result["corrections"]} of 2 |
 | Estimated model cost | US${result["spent"] / 1_000_000:.4f} |
 
-All four checks ran on these exact files (candidate `{result["candidate"][:12]}`) in an isolated container. GitHub runs no checks on this PR.
+All four checks ran on these exact files (candidate `{result["candidate"][:12]}`) in an isolated container. GitHub runs the project's tests again. Do not merge without its green tick.
 
 **Please read the code before you merge.** Passing tests do not prove that the requirement is fully met."""
 
