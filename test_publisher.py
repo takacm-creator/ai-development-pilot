@@ -13,7 +13,7 @@ import publisher
 import worker
 from models import ModelError, Reply
 from publisher import OWNER, Refused
-from test_live import BAD, E2E, GOOD, PLAN, QA, code, local
+from test_live import BAD, E2E, FOUND, GOOD, PLAN, QA, REVIEW, code, local
 
 BASE = "b" * 40
 OPEN = {"state": "open", "merged_at": None}
@@ -41,7 +41,7 @@ class FakeGitHub:
         ]
         self.main, self.refs, self.pulls, self.posts = set(), {}, [], []
         self.commits = {BASE: {"tree": {"sha": "t" * 40}, "parents": []}}
-        self.edits, self.broken = [], {}
+        self.edits, self.broken, self.comments = [], {}, []
 
     def editors(self, number):
         return self.edits
@@ -54,6 +54,8 @@ class FakeGitHub:
             return list(self.issues.values()) if first else []
         if kind == "issues" and rest.endswith("/events"):
             return self.events if first else []
+        if kind == "issues" and rest.endswith("/comments"):
+            return self.comments if first else []
         if kind == "issues":
             if int(rest) in self.broken:
                 raise self.broken[int(rest)]
@@ -94,6 +96,11 @@ class FakeGitHub:
             pull = {"html_url": "https://pr/1", "head": head} | OPEN
             self.pulls.append(pull)
             return pull
+        if path.endswith("/comments"):
+            app = {"id": int(publisher.APP)}
+            url = {"html_url": "https://comment/1", "performed_via_github_app": app}
+            self.comments.append(data | url)
+            return self.comments[-1]
         raise AssertionError(path)
 
 
@@ -143,7 +150,7 @@ class ExchangeTests(unittest.TestCase):
 
     def finished(self):
         (path,) = self.intake()
-        self.assertTrue(self.work(PLAN, code(GOOD), QA, E2E))
+        self.assertTrue(self.work(PLAN, code(GOOD), QA, E2E, REVIEW))
         job = json.loads(path.read_text())
         found = self.dirs["outbox"] / path.name
         return job, json.loads(found.read_text()), found
@@ -307,9 +314,18 @@ class ExchangeTests(unittest.TestCase):
             ("surrogate", {"files": files | {"cidr_validator.py": "\ud800"}}),
             ("blocked", {"stage": "blocked"}),
             ("missing gate", {"passed": result["passed"][1:]}),
-            ("gate on other code", {"passed": [["build", "0" * 40]] * 4}),
+            ("gate on other code", {"passed": [["build", "0" * 40]] * 5}),
             ("corrections", {"corrections": "1 | x"}),
             ("cost", {"spent": True}),
+            ("no examples field", {"examples": None}),
+            ("seven examples", {"examples": [["f(1)", "1", "result"]] * 7}),
+            ("table break", {"examples": [["f(1)", "1 | x", "result"]]}),
+            ("code span break", {"examples": [["f(1)", "` @all", "result"]]}),
+            ("line break", {"examples": [["f(1)\n", "1", "result"]]}),
+            ("unknown kind", {"examples": [["f(1)", "1", "fine"]]}),
+            ("odd kind", {"examples": [["f(1)", "1", ["result"]]]}),
+            ("remark", {"notes": ["` @everyone"]}),
+            ("long remark", {"notes": ["x" * 301]}),
         ):
             with self.subTest(name), self.assertRaises(Refused):
                 publisher.verify(job, result | change)
@@ -343,7 +359,7 @@ class ExchangeTests(unittest.TestCase):
     def test_one_bad_issue_does_not_stop_the_next(self):
         self.github.issues[13] = make(13, "module_b")
         self.assertEqual(len(self.intake()), 2)
-        replies = [PLAN, code(GOOD), QA, E2E]
+        replies = [PLAN, code(GOOD), QA, E2E, REVIEW]
         self.assertTrue(self.work(*replies))
         text = json.dumps(replies).replace("cidr_validator", "module_b")
         self.assertTrue(self.work(*json.loads(text)))
@@ -459,14 +475,14 @@ class ExchangeTests(unittest.TestCase):
         self.intake()
         for index, text in enumerate(("", "{}", "[]", '{"issue": "1"}')):
             (self.dirs["inbox"] / f"{index}-x.json").write_text(text)
-        self.assertTrue(self.work(PLAN, code(GOOD), QA, E2E))
+        self.assertTrue(self.work(PLAN, code(GOOD), QA, E2E, REVIEW))
 
     def test_blocked_job_is_not_repeated_or_published(self):
-        for index, replies in enumerate(
+        for index, (why, replies) in enumerate(
             (
-                [PLAN, {"files": {}}],
-                [PLAN, ModelError("timeout", None)],
-                [RuntimeError("unexpected")],
+                ("unusable", [PLAN, {"files": {}}]),
+                ("fault", [PLAN, ModelError("timeout", None)]),
+                ("fault", [RuntimeError("unexpected")]),
             )
         ):
             with self.subTest(index):
@@ -474,18 +490,166 @@ class ExchangeTests(unittest.TestCase):
                 self.intake()
                 self.assertFalse(self.work(*replies))
                 self.assertEqual(self.waiting(), [])
-                self.deliver()
-                self.assertEqual(self.github.posts, [])
+                for _ in range(2):
+                    self.assertEqual(self.deliver(), 0)
+                self.assertEqual(self.steps(), ["issues/12/comments"])
+                (body,) = [data["body"] for _, data in self.github.posts]
+                for sentence in publisher.STOPS[why]:
+                    self.assertIn(sentence, body)
                 (reason,) = self.dirs["state"].glob("*/blocked.txt")
                 self.assertTrue(reason.read_text())
+
+    def test_doubt_is_explained_once_and_only_as_plain_text(self):
+        self.intake()
+        note = "@everyone `x` | <b>\nCloses #1 \u00e9"
+        doubt = FOUND | {"tests": "", "findings": [{"plain": note}]}
+        self.assertFalse(self.work(PLAN, code(GOOD), QA, E2E, doubt))
+        self.assertEqual(self.deliver(), 0)
+        (comment,) = self.github.comments
+        self.assertIn("`@everyone 'x' / <b> Closes #1 ?`", comment["body"])
+        for receipt in self.dirs["receipts"].iterdir():
+            receipt.unlink()
+        self.assertEqual(self.deliver(), 0)
+        self.assertEqual(len(self.github.comments), 1)
+        for receipt in self.dirs["receipts"].iterdir():
+            receipt.unlink()
+        comment["performed_via_github_app"] = None  # Someone else copied the mark.
+        self.deliver()
+        self.assertEqual(len(self.github.comments), 2)
+
+    def test_altered_reason_or_changed_issue_gets_no_comment(self):
+        (path,) = self.intake()
+        self.work(PLAN, {"files": {}})
+        found = self.dirs["outbox"] / path.name
+        good = json.loads(found.read_text())
+        for change in (
+            {"why": "@everyone"},
+            {"why": ["doubt"]},
+            {"note": "`x"},
+            {"note": None},
+            {"issue": 13},
+            {"spec": "0" * 64},
+        ):
+            with self.subTest(change):
+                found.write_text(json.dumps(good | change))
+                self.assertEqual(self.deliver(), 0)
+        found.write_text(json.dumps(good))
+        self.github.issues[12]["body"] += "Also accept 33."
+        self.assertEqual(self.deliver(), 0)
+        self.assertEqual(self.github.posts, [])
+
+    def test_reasons(self):
+        def report(role="qa", corrections=0, late=False, cost=0, **data):
+            entry = {"role": role, "data": data, "cost": cost, "reserve": 5}
+            deadline = 0 if late else 9e12
+            return {
+                "history": [entry],
+                "corrections": corrections,
+                "deadline": deadline,
+            }
+
+        for given, summary, why in (
+            (None, "stopped: budget exhausted", "limit"),
+            (None, "stopped: expired", "time"),
+            (None, "stopped: unknown charge; keep reservation", "fault"),
+            (report(error="model: shared ceiling reached"), "", "limit"),
+            (report(cost=6, verdict="pass"), "", "limit"),
+            (report(error="model: the reply was not a JSON object"), "", "unusable"),
+            (report(error="model: the call timed out"), "", "fault"),
+            (report(error="runner: no docker"), "", "fault"),
+            (report(error="the reviewer sent no tests"), "", "unusable"),
+            (report("review", late=True, verdict="pass"), "", "time"),
+            (report(late=True, verdict="fail"), "", "time"),
+            (report(verdict="fail"), "", "unusable"),
+            (report(corrections=2, verdict="fail"), "", "corrections"),
+            (report("tests", corrections=2, exit_code=1), "", "corrections"),
+        ):
+            with self.subTest(why, summary=summary):
+                self.assertEqual(worker.reason(given, summary), (why, ""))
+        doubt = f"{worker.live.DOUBT}: budget exhausted"
+        found = worker.reason(report("review", error=doubt), "")
+        self.assertEqual(found, ("doubt", "budget exhausted"))
+
+    def test_job_finished_by_an_older_version_does_not_stop_the_queue(self):
+        (path,) = self.intake()
+        real = worker.live.deliver
+
+        def deliver(*args, **options):
+            job = real(*args, **options)
+            return job | {"history": job["history"][:-1]}
+
+        with patch.object(worker.live, "deliver", deliver):
+            self.assertFalse(self.work(PLAN, code(GOOD), QA, E2E, REVIEW))
+        self.assertEqual(self.waiting(), [])
+        found = json.loads((self.dirs["outbox"] / path.name).read_text())
+        self.assertEqual((found["stage"], found["why"]), ("blocked", "fault"))
+
+    def test_stopped_job_of_a_closed_or_unlabelled_issue_gets_no_comment(self):
+        self.intake()
+        self.work(PLAN, {"files": {}})
+        for change in ({"state": "closed"}, {"labels": []}):
+            self.github.issues[12] = make(12) | change
+            self.assertEqual(self.deliver(), 0)
+        self.assertEqual(self.github.posts, [])
+
+    def test_token_asks_for_exactly_the_needed_permissions(self):
+        sent = []
+
+        def post(url, json, timeout):
+            sent.append(json)
+            return SimpleNamespace(
+                raise_for_status=lambda: None, json=lambda: {"token": "t"}
+            )
+
+        session = SimpleNamespace(headers={}, post=post)
+        modules = {
+            "jwt": SimpleNamespace(encode=lambda *_, **__: "j"),
+            "requests": SimpleNamespace(Session=lambda: session),
+        }
+        with patch.dict("sys.modules", modules):
+            publisher.GitHub(b"key")
+        rights = {"contents": "write", "issues": "write", "pull_requests": "write"}
+        wanted = {"repository_ids": [publisher.REPO_ID], "permissions": rights}
+        self.assertEqual(sent, [wanted])
+
+    def test_every_kind_of_example_is_named(self):
+        job, result, _ = self.finished()
+        rows = [["f(2)", "ValueError", "refused"], ["f(3)", "IndexError", "error"]]
+        body = publisher.describe(job, result | {"examples": rows})
+        self.assertIn("| `f(2)` | Refused: `ValueError` |", body)
+        self.assertIn("| `f(3)` | Stopped with an error: `IndexError` |", body)
+        body = publisher.describe(job, result | {"examples": []})
+        self.assertIn("merge on the green tick alone.", body)
+
+    def test_more_than_three_remarks_are_counted(self):
+        (path,) = self.intake()
+        many = [{"plain": f"Remark {n}."} for n in range(5)]
+        review = REVIEW | {"findings": many}
+        self.assertTrue(self.work(PLAN, code(GOOD), QA, E2E, review))
+        found = json.loads((self.dirs["outbox"] / path.name).read_text())
+        last = "3 more remarks are not shown here."
+        self.assertEqual(found["notes"], ["Remark 0.", "Remark 1.", last])
+        self.assertEqual(self.deliver(), 0)
+        self.assertEqual(len(self.github.pulls), 1)
 
     def test_text_from_models_stays_out_of_the_description(self):
         self.intake()
         plan = PLAN | {"goal": "@everyone"}
-        self.work(plan, code(GOOD) | {"self_review": "@everyone"}, QA, E2E)
+        review = REVIEW | {"findings": [{"plain": "`@all` | é"}]}
+        self.work(plan, code(GOOD) | {"self_review": "@everyone"}, QA, E2E, review)
         self.deliver()
         self.assertEqual(len(self.github.pulls), 1)
         self.assertNotIn("@everyone", json.dumps(self.github.posts))
+        self.assertIn("- `'@all' / ?`\n", self.github.posts[-1][1]["body"])
+
+    def test_description_shows_the_request_and_real_results(self):
+        self.finished()
+        self.deliver()
+        body = self.github.posts[-1][1]["body"]
+        self.assertIn("> Accept integers from 0 to 32. Reject booleans.\n", body)
+        self.assertNotIn("Module:", body)
+        self.assertIn("| `is_valid_prefix_length(24)` | Result: `True` |\n", body)
+        self.assertIn("The AI reviewer had no remarks.", body)
 
     def test_publisher_stands_alone(self):
         source = Path(publisher.__file__).read_text(encoding="utf-8")

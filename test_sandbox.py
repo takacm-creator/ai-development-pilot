@@ -5,7 +5,7 @@ from sandbox import command
 
 class SandboxTests(unittest.TestCase):
     def test_only_fixed_entrypoints(self):
-        for role in ("architect", "developer", "qa", "e2e", "build", "tests"):
+        for role in ("architect", "developer", "qa", "e2e", "review", "build", "tests"):
             args = command(role, "python@sha256:" + "1" * 64, "pilot-1")
             for arg in (
                 "--network=none",

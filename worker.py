@@ -1,20 +1,21 @@
-"""Run the oldest waiting job through the four roles. No GitHub access.
+"""Run the oldest waiting job through the five roles. No GitHub access.
 
 The inbox is written by the publisher's account and is read-only here. A finished job
-is copied to the outbox. A blocked job stays in the state directory with its reason.
+is copied to the outbox. For a blocked job, the outbox gets a fixed reason code, and the
+full reason stays in the state directory.
 """
 
+import hashlib
 import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 import live
 from models import Purse
-from workflow import Blocked
-
-GATES = ("build", "tests", "qa", "e2e")
+from workflow import GATES, Blocked, failed
 
 
 def jobs(inbox, outbox, state):
@@ -42,6 +43,43 @@ def load(path):
     return job if usable else None
 
 
+def clean(note):
+    """Reduce model text to one line that cannot leave a Markdown code span."""
+    line = " ".join(note.split()).replace("`", "'").replace("|", "/")
+    return re.sub(r"[^ -~]", "?", line)[:300]
+
+
+def reason(report, summary):
+    """Return a fixed code for the owner, and the reviewer's remark for a doubt."""
+    if not report or not report["history"]:
+        known = {"stopped: budget exhausted": "limit", "stopped: expired": "time"}
+        return known.get(summary, "fault"), ""
+    last = report["history"][-1]
+    error = str(last["data"].get("error", ""))
+    if error.startswith(live.DOUBT):
+        return "doubt", clean(error.removeprefix(live.DOUBT).lstrip(": "))
+    if error == "model: shared ceiling reached" or last["cost"] > last["reserve"]:
+        return "limit", ""
+    if time.time() >= report["deadline"]:
+        return "time", ""
+    if failed(last) and report["corrections"] >= 2:
+        return "corrections", ""
+    technical = error.startswith(("runner:", "model:")) and "JSON" not in error
+    return ("fault" if technical else "unusable"), ""
+
+
+def stopped(job, report, summary):
+    why, note = reason(report, summary)
+    return {
+        "issue": job["issue"],
+        "base": job["base"],
+        "spec": hashlib.sha256(job["spec"].encode()).hexdigest(),
+        "stage": "blocked",
+        "why": why,
+        "note": note,
+    }
+
+
 def result(job, report, files):
     """Report only gates that passed on the final candidate, in order."""
     final = report["revision"]["candidate"]
@@ -50,6 +88,12 @@ def result(job, report, files):
         for entry in report["history"][-len(GATES) :]
         if entry["data"].get("verdict") == "pass" or entry["data"].get("exit_code") == 0
     ]
+    last = report["history"][-1]
+    if last["role"] != GATES[-1]:
+        raise ValueError("this job ended without a final review")
+    review, notes = last["data"], [clean(note) for note in last["data"]["notes"]]
+    if len(notes) > 3:
+        notes[2:] = [f"{len(notes) - 2} more remarks are not shown here."]
     return {
         "issue": job["issue"],
         "base": job["base"],
@@ -60,14 +104,27 @@ def result(job, report, files):
         "passed": passed,
         "corrections": report["corrections"],
         "spent": report["spent"],
+        "examples": review["examples"],
+        "notes": notes,
     }
+
+
+def send(path, data):
+    """Appear complete or not at all. Readable by the publisher's group."""
+    part = path.with_name(f".{path.name}.part")
+    with part.open("w", encoding="utf-8") as out:
+        json.dump(data, out)
+        out.flush()
+        os.fsync(out.fileno())
+    part.chmod(0o640)
+    part.replace(path)
 
 
 def work(path, job, outbox, state, purse, runner, **options):
     directory = state / path.stem
     directory.mkdir(mode=0o700, exist_ok=True)
     task = {"module": job["module"], "spec": job["spec"]}
-    report = files = None
+    report = done = None
     try:
         report = live.deliver(
             job["issue"],
@@ -81,23 +138,20 @@ def work(path, job, outbox, state, purse, runner, **options):
         summary = live.summary(report)
         store = live.Store(directory, job["issue"], job["spec"], job["base"])
         files = store.load(live.Revision(**report["revision"]))
+        if report["stage"] == "awaiting_human":
+            done = result(job, report, files)
     except Blocked as reason:
         summary = f"stopped: {reason}"
         if str(reason) == "stage unavailable":
             summary += " (an earlier run was interrupted, so its cost is unknown)"
     except Exception as error:  # noqa: BLE001 - do not hold up the queue
-        summary = f"stopped: {type(error).__name__}: {error}"
+        report, summary = None, f"stopped: {type(error).__name__}: {error}"
     print(f"issue {job['issue']}\n{summary}")
-    if not files or report["stage"] != "awaiting_human":
+    if not done:
+        send(outbox / path.name, stopped(job, report, summary))
         (directory / "blocked.txt").write_text(summary, encoding="utf-8")
         return False
-    part = outbox / f".{path.name}.part"
-    with part.open("w", encoding="utf-8") as out:
-        json.dump(result(job, report, files), out)
-        out.flush()
-        os.fsync(out.fileno())
-    part.chmod(0o640)
-    part.replace(outbox / path.name)
+    send(outbox / path.name, done)
     return True
 
 

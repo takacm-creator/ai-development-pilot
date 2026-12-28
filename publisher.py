@@ -2,7 +2,8 @@
 
 This program holds the GitHub App key, so it runs under its own account from a
 root-owned copy. It has no AI, never runs candidate code, imports nothing from this
-repository and has no merge action. It only ever adds two new files on a new branch.
+repository and has no merge action. It only ever adds two new files on a new branch, or
+one comment on an issue whose job stopped.
 """
 
 import hashlib
@@ -24,7 +25,44 @@ INSTALLATION = 195028433
 LABEL = "ai-ready"
 API = "https://api.github.com"
 LIMIT = 400_000
-GATES = ["build", "tests", "qa", "e2e"]
+GATES = ["build", "tests", "qa", "e2e", "review"]
+# Printable ASCII without backtick and pipe: it cannot leave a code span or table cell.
+PLAIN = r"[ -_a-{}~]"
+KINDS = {
+    "result": "Result",
+    "refused": "Refused",
+    "error": "Stopped with an error",
+}
+RETRY = (
+    "To try again, change the text of this issue, for example by making a rule more"
+    " precise. That starts a new paid job of at most US$0.40."
+)
+STOPS = {
+    "doubt": (
+        "The AI code reviewer suspects a mistake but could not prove it with a test.",
+        RETRY,
+    ),
+    "corrections": (
+        "The checks kept finding mistakes until no corrections were left.",
+        RETRY,
+    ),
+    "unusable": ("One of the AI roles gave an answer that could not be used.", RETRY),
+    "time": ("The job took longer than its time limit.", RETRY),
+    "limit": (
+        "A spending limit was reached, for this job or for the whole pilot.",
+        (
+            "Check the spending first. If the limit for the whole pilot is used up, a"
+            " new job would stop as well."
+        ),
+    ),
+    "fault": (
+        "There was a technical problem, for example a model that did not answer.",
+        (
+            "The wording of this issue is not the cause. Adding a sentence starts a new"
+            " paid job of at most US$0.40. If that stops too, the server needs a check."
+        ),
+    ),
+}
 EDITS = """query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) { issue(number: $number) {
     userContentEdits(first: 100) {
@@ -66,7 +104,7 @@ class GitHub:
             "repository_ids": [REPO_ID],
             "permissions": {
                 "contents": "write",
-                "issues": "read",
+                "issues": "write",  # Only for a comment when a job stops.
                 "pull_requests": "write",
             },
         }
@@ -261,12 +299,20 @@ def intake(github, inbox, say=print):
     return len(unsure)
 
 
-def verify(job, result):
+def plain(value, limit):
+    return isinstance(value, str) and re.fullmatch(f"{PLAIN}{{1,{limit}}}", value)
+
+
+def same_job(job, result):
     """Check a result against the job that this program itself wrote."""
     require(isinstance(result, dict), "the result is not an object")
     for key in ("issue", "base"):
         require(result.get(key) == job[key], f"the result has another {key}")
     require(result.get("spec") == sha256(job["spec"]), "another requirement")
+
+
+def verify(job, result):
+    same_job(job, result)
     files, module = result.get("files"), job["module"]
     require(
         isinstance(files, dict)
@@ -287,12 +333,75 @@ def verify(job, result):
     corrections, cost = result.get("corrections"), result.get("spent")
     require(type(corrections) is int and 0 <= corrections <= 2, "corrections")
     require(type(cost) is int and 0 <= cost <= 1_000_000, "cost")
+    examples, notes = result.get("examples"), result.get("notes")
+    require(
+        isinstance(examples, list)
+        and len(examples) <= 6
+        and all(
+            isinstance(row, list)
+            and len(row) == 3
+            and plain(row[0], 120)
+            and plain(row[1], 120)
+            and isinstance(row[2], str)
+            and row[2] in KINDS
+            for row in examples
+        ),
+        "the examples are not usable",
+    )
+    require(
+        isinstance(notes, list)
+        and len(notes) <= 3
+        and all(plain(note, 300) for note in notes),
+        "the reviewer's remarks are not usable",
+    )
     return files
 
 
 def describe(job, result):
-    """Fixed wording only. Text from a model never reaches the pull request body."""
+    """Fixed wording, the owner's own text, and short plain values in code spans."""
+    asked = re.sub(r"(?m)^Module:.*\n?", "", job["spec"]).strip()
+    quoted = "\n".join(f"> {line}".rstrip() for line in asked.split("\n"))
+    shown = (
+        "**There are no examples for this code, so you cannot compare results.** Do not"
+        " merge on the green tick alone."
+    )
+    if result["examples"]:
+        rows = (
+            f"| `{call}` | {KINDS[kind]}: `{value}` |"
+            for call, value, kind in result["examples"]
+        )
+        shown = "| Example | What the code does |\n|---|---|\n" + "\n".join(rows)
+    doubts = "The AI reviewer had no remarks."
+    if result["notes"]:
+        lines = (f"- `{note}`" for note in result["notes"])
+        doubts = "Remarks of the AI reviewer, not proved by a test:\n" + "\n".join(
+            lines
+        )
     return f"""Closes #{job["issue"]}.
+
+## What you asked for
+
+{quoted}
+
+## What the code does
+
+These results come from running the code, not from an AI's description.
+
+{shown}
+
+## Still uncertain
+
+{doubts}
+
+Tests and an AI review can both miss a mistake.
+
+## Your decision
+
+1. Compare the examples with what you asked for.
+2. Wait for GitHub's green tick. It runs the project's tests again.
+3. If both are right, merge. If not, close this pull request and make the issue clearer.
+
+<details><summary>Technical details</summary>
 
 Written and reviewed by AI. Adds `{job["module"]}.py` and its tests; no other file changes.
 
@@ -302,12 +411,42 @@ Written and reviewed by AI. Adds `{job["module"]}.py` and its tests; no other fi
 | Developer's own tests | passed |
 | Independent QA tests | passed |
 | End-to-end tests, written without seeing the code | passed |
+| Code review by a third AI model | no mistake proved |
 | Corrections used | {result["corrections"]} of 2 |
 | Estimated model cost | US${result["spent"] / 1_000_000:.4f} |
 
-All four checks ran on these exact files (candidate `{result["candidate"][:12]}`) in an isolated container. GitHub runs the project's tests again. Do not merge without its green tick.
+All checks were made on these exact files (candidate `{result["candidate"][:12]}`). Tests ran in an isolated container.
 
-**Please read the code before you merge.** Passing tests do not prove that the requirement is fully met."""
+</details>"""
+
+
+def explain(job, result):
+    """Tell the owner on the issue that a job stopped. Return the comment's address."""
+    same_job(job, result)
+    why, note, number = result.get("why"), result.get("note"), job["issue"]
+    require(isinstance(why, str) and why in STOPS, "unknown reason")
+    require(note == "" or plain(note, 300), "the remark is not usable")
+    cause, advice = STOPS[why]
+    remark = f"\n\nIts remark: `{note}`" if note else ""
+    return f"""**The AI team stopped working on this issue, so there is no pull request.**
+
+{cause}{remark}
+
+{advice}
+
+<!-- pilot-job {number}-{result["spec"][:12]} -->"""
+
+
+def comment(github, job, result):
+    body, number = explain(job, result), job["issue"]
+    now = task(approved(github, number))
+    require(now["spec"] == job["spec"], "the issue changed after the work started")
+    mark = body.rpartition("\n")[2]
+    for old in pages(github, f"issues/{number}/comments?"):
+        app = (old.get("performed_via_github_app") or {}).get("id")
+        if str(app) == APP and mark in (old["body"] or ""):
+            return old["html_url"]  # Made before a crash.
+    return github.post(f"issues/{number}/comments", body=body)["html_url"]
 
 
 def store(github, job, files):
@@ -368,7 +507,7 @@ def publish(github, job, result):
 
 
 def deliver(github, inbox, outbox, receipts, say=print):
-    """Publish finished jobs. Count unexpected errors, but try every job."""
+    """Publish finished jobs and explain stopped ones. Count unexpected errors, but try every job."""
     problems = 0
     for source in sorted(inbox.glob("[0-9]*.json")):
         found, receipt = outbox / source.name, receipts / source.name
@@ -377,7 +516,9 @@ def deliver(github, inbox, outbox, receipts, say=print):
         number = source.name.partition("-")[0]
         try:
             job = json.loads(source.read_text(encoding="utf-8"))
-            url = publish(github, job, read(found))
+            result = read(found)
+            ended = isinstance(result, dict) and result.get("stage") == "blocked"
+            url = (comment if ended else publish)(github, job, result)
             write(receipt, {"url": url})
             say(f"issue {number}: {url}")
         except Refused as reason:

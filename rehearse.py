@@ -59,7 +59,7 @@ def exercise(directory, runner):
             if stage == "developer" and job["corrections"]:
                 current = good
             snapshot = (files if current == good else broken).copy()
-            if stage in ("qa", "e2e"):
+            if stage in ("qa", "e2e", "review"):
                 snapshot["test_journey.py"] = EXTRA
             try:
                 code, log = runner(stage, snapshot)
@@ -100,6 +100,8 @@ def exercise(directory, runner):
                         "journey": "normalize mixed label",
                         "observed": proof,
                     }
+                elif stage == "review":
+                    data = {"verdict": "pass", "observed": proof}
             data.update(runner_exit=code, log_hash=proof, test_count=count)
             flow.record(ticket, current, data, cost=0)
 

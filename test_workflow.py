@@ -19,6 +19,7 @@ FAILURES = {
     "tests": {"exit_code": 1},
     "qa": {"verdict": "fail", "kind": "code", "defect": DEFECT},
     "e2e": {"verdict": "fail", "defect": DEFECT},
+    "review": {"verdict": "fail", "kind": "code", "defect": DEFECT},
 }
 
 
@@ -68,6 +69,7 @@ class FlowTests(unittest.TestCase):
                 "journey": "import and normalize",
                 "observed": "ok",
             },
+            "review": {"verdict": "pass", "observed": "no mistake proved"},
         }[role] | changes
 
     def finish(self, role, **changes):
@@ -78,14 +80,14 @@ class FlowTests(unittest.TestCase):
     def test_exact_sequence_and_restart(self):
         self.finish("architect")
         self.open_db()
-        for role in ("developer", "build", "tests", "qa", "e2e"):
+        for role in STAGES[1:-1]:
             self.finish(role)
         self.assertEqual(self.flow.status(10)["stage"], "awaiting_human")
         with self.assertRaises(Blocked):
             self.flow.claim(10, "merge", model="fixture", reserve=0)
 
     def advance_to(self, target):
-        for role in ("architect", "developer", "build", "tests", "qa", "e2e"):
+        for role in STAGES[:-1]:
             if role == target:
                 return
             self.finish(role)
@@ -191,6 +193,9 @@ class FlowTests(unittest.TestCase):
             ("qa", {"defect": DEFECT}),
             ("qa", {"verdict": "fail", "kind": "code", "defect": {}}),
             ("e2e", {"observed": ""}),
+            ("review", {"observed": ""}),
+            ("review", {"verdict": "block"}),
+            ("review", {"verdict": "fail", "kind": "code", "defect": {}}),
         ):
             with self.subTest(role=role, change=change):
                 self.fresh(role + "-".join(change))
