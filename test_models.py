@@ -118,6 +118,19 @@ class AskTests(unittest.TestCase):
         text = '{"a": "\\\\u0000 \\\\x00 é", "b": 1.5}'
         self.assertEqual(models.parse(text), {"a": "\\u0000 \\x00 é", "b": 1.5})
 
+    def test_small_slips_in_the_wrapping_are_accepted(self):
+        whole = {"a": {"b": "x"}, "c": "```"}
+        text = json.dumps(whole)
+        for reply in (text, f"```json\n{text}", f"{text}\n```", f"```\n{text}\n```"):
+            with self.subTest(reply):
+                self.assertEqual(models.parse(reply), whole)
+        for reply in (text[:-1], f"```json\n{text[:-1]}"):
+            with self.subTest(reply):
+                self.assertEqual(models.parse(reply), whole)
+        for reply in ('{"a": {"b": {"c": 1', '{"a": "cut o', '{"a": 1,', "{", "}", ""):
+            with self.subTest(reply):
+                self.assertEqual(models.parse(reply), {} if reply == "{" else None)
+
     def test_a_call_that_never_started_is_free(self):
         with (
             patch.object(models, "HERMES", [str(self.dir / "missing")]),

@@ -113,14 +113,20 @@ def storable(value):
 
 
 def parse(reply):
+    """Read one JSON object. Accept a stray code fence and one missing last brace."""
     reply = reply.strip()
-    if reply.startswith("```") and reply.endswith("```"):
-        reply = reply[3:-3].removeprefix("json")
-    try:
-        data = json.loads(reply, strict=False)
+    if reply.startswith("```"):
+        reply = reply[3:].removeprefix("json")
+    reply = reply.removesuffix("```").rstrip()
+    for ending in ("", "}"):
+        try:
+            data = json.loads(reply + ending, strict=False)
+        except ValueError:
+            continue
+        except RecursionError:
+            return None
         return data if isinstance(data, dict) and storable(data) else None
-    except (ValueError, RecursionError):
-        return None
+    return None
 
 
 def once(model, prompt, purse, label):

@@ -147,7 +147,11 @@ def architect(job, reply):
 def developer(task, reply, runner):
     """Return the result and the files, or an error and no files."""
     names = {f"{task['module']}.py", f"test_{task['module']}.py"}
-    files = reply.get("files")
+    files, review = reply.get("files"), reply.get("self_review")
+    if isinstance(files, dict) and review is None and "self_review" in files:
+        # A brace in the wrong place puts the note among the files.
+        review = files["self_review"]
+        files = {k: v for k, v in files.items() if k != "self_review"}
     if (
         not isinstance(files, dict)
         or set(files) != names
@@ -159,7 +163,7 @@ def developer(task, reply, runner):
     if code == 0:
         return {"error": "the tests pass without an implementation"}, None
     red = f"exit {code} without an implementation"
-    return {"red": red, "self_review": reply.get("self_review")}, files
+    return {"red": red, "self_review": review}, files
 
 
 def judge(role, task, job, reply, files, runner):

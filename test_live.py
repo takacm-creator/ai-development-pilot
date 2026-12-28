@@ -94,6 +94,17 @@ class DeliveryTests(unittest.TestCase):
         )
         self.assertEqual(final["cidr_validator.py"], GOOD)
 
+    def test_note_among_the_files_is_moved_out(self):
+        reply = code(GOOD)
+        reply["files"]["self_review"] = reply.pop("self_review")
+        job = self.deliver(PLAN, reply, QA, E2E)
+        self.assertEqual(self.outcome(job), ("awaiting_human", 0, 400))
+        self.assertEqual(job["history"][1]["data"]["self_review"], "checked")
+        final = live.Store(self.dir, 3, live.TASKS[3]["spec"]).load(
+            live.Revision(**job["revision"])
+        )
+        self.assertEqual(sorted(final), ["cidr_validator.py", "test_cidr_validator.py"])
+
     def test_reviewers_see_only_what_their_role_allows(self):
         self.deliver(PLAN, code(GOOD), QA, E2E)
         prompts = {label.split(":")[1]: text for label, _, text in self.asked}
