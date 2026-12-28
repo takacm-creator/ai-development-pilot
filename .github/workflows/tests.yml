@@ -1,0 +1,32 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2 # The first parent is main, which shows what the PR changes.
+          persist-credentials: false
+
+      - name: Import check for AI pull requests
+        if: startsWith(github.head_ref, 'ai/')
+        run: |
+          changed=$(mktemp -d)
+          git diff --name-only -z HEAD^1 HEAD | xargs -0 cp -t "$changed"
+          ls "$changed"
+          cd "$changed"
+          python3 -B "$GITHUB_WORKSPACE/screen.py"
+
+      - name: All tests
+        run: python3 -B -m unittest -v
