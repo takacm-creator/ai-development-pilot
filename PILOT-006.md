@@ -26,9 +26,10 @@ python3 -B live.py "$image" ~/pilot-state/run1 ~/pilot-state/purse.sqlite 3
 ```
 
 - A verdict comes from executing tests, not from a model's opinion. Every test must finish as `ok`: a skipped test or an expected failure is not evidence. QA must map each criterion to methods that unittest reported as `ok`, so a criterion that no test can prove blocks the job. E2E sees the requirement but not the plan or the code.
-- Reviewer tests that do not load or run, or whose class or module setup fails, block the job. They are never counted as a pass or as a code defect. A hang, a kill for example at the memory limit, or a missing function that the tests import from the module does count as a defect. So does a reviewer test that runs but asserts something wrong, which can use up a correction.
+- QA and E2E tests that do not load or run, or whose class or module setup fails, block the job. They are never counted as a pass or as a code defect. A hang, a kill for example at the memory limit, or a missing function that the tests import from the module does count as a defect. So does a reviewer test that runs but asserts something wrong, which can use up a correction.
 - Use one `purse.sqlite` for all of PILOT-006. It refuses a call before it could pass the shared ceiling, and counts a timeout or missing cost report at the full reservation. The ledger stores its ceiling and rejects a different `CAP`, so raising the limit takes the owner's decision and a deliberate change to both. A call that never started is free. Hermes runs these calls through its gateway, so a timed-out call may still finish and cost more than its reservation. Costs are Hermes estimates from list prices, not invoices. For both reasons, keep a spending limit on the OpenRouter key too.
-- The build stage reads the module without running it (`screen.py`). Only listed imports are accepted, and the usual ways to reach the interpreter, the test runner or its output are refused, so generated code cannot simply print a passing report. A refusal is a normal build failure and uses a correction. This raises the bar; it is not proof against a determined attacker. The developer's own test file is not checked this way, so only QA and E2E results count as independent evidence. A module could also return objects that claim to equal everything; QA reads the code, but nothing else detects that.
+- The final reviewer comes from a third model family. It reads the requirement and the code after all tests passed. A mistake counts only when the reviewer's own test fails on the code; then the work returns to the developer and uses a correction. A block without such a test stops the job as a doubt, because nothing shows who is right. A pass is not proof: it means that no mistake was found. If the reviewer passes the code but also sent a test that cannot be used, the pull request says so. The reviewer also names 4 to 6 example calls. They must be plain calls with literal arguments, and their results come from running the module. A call that does not fit the module is left out, and a crash is shown as an error, not as a refusal.
+- The build stage reads the module without running it (`screen.py`). Only listed imports are accepted, and the usual ways to reach the interpreter, the test runner or its output are refused, so generated code cannot simply print a passing report. A refusal is a normal build failure and uses a correction. This raises the bar; it is not proof against a determined attacker. The developer's own test file is not checked this way, so only QA, E2E and review results count as independent evidence. A module could also return objects that claim to equal everything; QA reads the code, but nothing else detects that.
 
 ## From issue to pull request
 
@@ -43,12 +44,25 @@ Two programs exchange files in `/srv/pilot` and run under separate accounts:
 
 1. The owner writes an issue with exactly one line `Module: name` and adds the label `ai-ready`. The issue, every edit of its text or title, and the label must all come from the owner's account.
 2. The publisher saves the requirement and the current `main` commit to the inbox.
-3. The worker runs one job at a time through the four roles. Only a job that ends at `awaiting_human` reaches the outbox. A blocked job stays in `~/pilot-state/jobs/<job>/blocked.txt` and is not repeated. Nothing on GitHub shows this yet. To allow another attempt, change the issue text, for example by adding a sentence. That starts a new job with its own limit of US$0.40, still within the total.
+3. The worker runs one job at a time through the five roles. A blocked job is not repeated. Its full reason stays in `~/pilot-state/jobs/<job>/blocked.txt`, and the outbox gets a fixed reason code. The publisher turns that code into one comment on the issue. To allow another attempt, change the issue text, for example by adding a sentence. That starts a new job with its own limit of US$0.40, still within the total.
 4. The publisher checks the result against its own copy of the job, checks the issue again on GitHub and opens a pull request that adds exactly two new files. It never changes an existing file and has no merge action. The ruleset on `main` enforces that separately.
 5. GitHub runs all tests again on its own machines (`.github/workflows/tests.yml`), and the import check again for AI pull requests. This does not depend on what the `hermes` account reported. The publisher's token has no permission for workflow files, so an AI pull request cannot weaken this check.
-6. The owner waits for the green tick, reads the code, approves and merges, which closes the issue.
+6. The pull request shows the owner's request, the example calls with their real results, and remarks that the reviewer could not prove. The owner compares the examples with the request, waits for the green tick, approves and merges, which closes the issue. Text from a model appears only as short plain ASCII inside code spans.
 
 Changing the text of a labelled issue starts a new job. When an issue is closed, changed or loses its label, the publisher sets the old job aside as `.withdrawn`, so a job that has not started will not run. A job that is already running finishes, but its result is not published. Reopening an issue continues a job that was set aside. If that job already led to a pull request, only a changed text starts new work. Two open issues cannot use the same module name; the second is refused. The publisher trusts the `hermes` account to report the gates honestly; it does not run the tests again. Anyone who controls that account could therefore open a misleading pull request, but could not merge it.
+
+The GitHub App needs the repository permissions Contents, Pull requests and Issues, each with read and write access. Without write access to issues, GitHub refuses the token and the publisher does nothing, so change the permission before installing this version.
+
+Order for an update that changes what the two programs exchange:
+
+1. Stop `pilot-worker.timer` and let a running job finish.
+2. Wait until the publisher has handled every finished job. It refuses results in an older format.
+3. Change the App permission and, if GitHub asks for it, accept it for the installation.
+4. Update `~/pilot-worker`, but keep its timer stopped.
+5. Install the publisher and check one clean run.
+6. Start `pilot-worker.timer`.
+
+A blocked job is normally retried by changing the issue text. An operator who restarts the same job with `Controller.reconcile` must also remove its `blocked.txt`, its file in the outbox and the publisher's receipt in `/var/lib/pilot-publisher`.
 
 `deploy/install.sh` sets up the publisher. The owner runs it with sudo from a clean checkout of `main` that `hermes` cannot change, for example in the home directory of `aiadmin`. It stops if `hermes` can change the checkout or read the key.
 
@@ -80,7 +94,17 @@ E2E tests are written once per trial and then run against four variants, so thos
 
 DeepSeek therefore reviews. GLM writes, so that author and reviewer come from different families. Both GLM developer failures failed their own tests; the hidden tests were not run on them, so the code itself may have been right. DeepSeek at low reasoning effort was no cheaper and slightly less accurate, so the default effort stays.
 
-Full runs with this setup, on 23 and 24 December 2026:
+Reviewer comparison on 28 December 2026 with `bench_review.py`: twelve planted mistakes and correct code, in five small modules. "Proved" means that the reviewer's own test fails on the mistake and passes on the correct code.
+
+| Model | Mistakes proved | Correct code passed | Cost in US cents per review |
+|---|---|---|---|
+| Claude Haiku 5.5 | 12/12 | 10/10 | 0.08 |
+| GPT-6 Luna | 10/12 | 10/10 | 0.06 |
+| Claude Sonnet 5.6 | 10/10 | 9/9 | 0.92 |
+
+GPT-6 Luna noticed one more mistake without proving it, and one of its calls timed out. Sonnet stopped at the limit for this comparison. The prompt in use now also asks for examples, which the comparison did not. The mistakes were planted by the author of this code, so the result supports the choice of Haiku for tasks like these and says little about others.
+
+Full runs before the review role existed, on 23 and 24 December 2026:
 
 | Issue | Result | Corrections | Cost in US cents |
 |---|---|---|---|
@@ -97,6 +121,7 @@ Both finished candidates also passed the hidden tests. In the last run all three
 - Developer: provide the failing baseline and a self-review. Only this stage can introduce a candidate revision. Build and test are separate mandatory runner steps.
 - QA: fresh context, independent test case and observation per criterion. Code defects return to development. Design problems return to architecture.
 - E2E: check the original journey on a fresh candidate. Send reproduction, expected and actual results, impact and a regression case to the architect on failure.
+- Review: compare the final code with the requirement. A proved mistake returns to development.
 
 ## Trust boundary
 

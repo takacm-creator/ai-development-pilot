@@ -35,6 +35,19 @@ PLAN = {
 }
 QA = {"tests": STRICT, "covers": {"A1": "test_bool"}, "extra": "booleans"}
 E2E = {"tests": STRICT, "journey": "validate a prefix"}
+REVIEW = {
+    "verdict": "pass",
+    "findings": [],
+    "tests": "",
+    "examples": ["is_valid_prefix_length(24)", "is_valid_prefix_length(True)"],
+}
+FOUND = REVIEW | {
+    "verdict": "block",
+    "findings": [{"plain": "It accepts yes and no as numbers."}],
+    "tests": STRICT,
+}
+WEAK = QA | {"tests": OWN, "covers": {"A1": "test_range"}}
+BLIND = E2E | {"tests": OWN}  # Neither of these notices that BAD is wrong.
 
 
 def code(module, tests=OWN):
@@ -71,6 +84,8 @@ class DeliveryTests(unittest.TestCase):
         waiting = list(replies)
 
         def ask(model, prompt, purse, label):
+            if label.endswith(":review") and not waiting:
+                return Reply(REVIEW, 0, 1.0)  # Tests about earlier stages.
             self.asked.append((label, model, prompt))
             reply = waiting.pop(0)
             if isinstance(reply, Exception):
@@ -104,6 +119,123 @@ class DeliveryTests(unittest.TestCase):
             live.Revision(**job["revision"])
         )
         self.assertEqual(sorted(final), ["cidr_validator.py", "test_cidr_validator.py"])
+
+    def test_review_shows_real_results(self):
+        job = self.deliver(PLAN, code(GOOD), QA, E2E, REVIEW)
+        self.assertEqual(self.outcome(job), ("awaiting_human", 0, 500))
+        self.assertEqual(
+            job["history"][-1]["data"]["examples"],
+            [
+                ["is_valid_prefix_length(24)", "True", "result"],
+                ["is_valid_prefix_length(True)", "False", "result"],
+            ],
+        )
+        label, model, prompt = self.asked[-1]
+        self.assertEqual((label, model), ("3:review", live.MODELS["review"]))
+        self.assertIn(GOOD, prompt)
+        self.assertIn(live.TASKS[3]["spec"], prompt)
+
+    def test_proved_mistake_returns_to_developer(self):
+        replies = [PLAN, code(BAD), WEAK, BLIND, FOUND, code(GOOD), QA, E2E, REVIEW]
+        job = self.deliver(*replies)
+        self.assertEqual(self.outcome(job), ("awaiting_human", 1, 900))
+        self.assertIn("It accepts yes and no as numbers.", self.asked[5][2])
+        self.assertIn("test_bool", self.asked[5][2])
+
+    def test_failing_review_test_counts_even_when_the_reviewer_says_pass(self):
+        found = FOUND | {"verdict": "pass"}
+        replies = [PLAN, code(BAD), WEAK, BLIND, found, code(GOOD), QA, E2E, REVIEW]
+        self.assertEqual(self.deliver(*replies)["corrections"], 1)
+
+    def test_doubt_without_proof_stops_the_job(self):
+        for index, change in enumerate(
+            (
+                {"tests": ""},
+                {"tests": None},
+                {"tests": OWN},
+                {"tests": "def broken("},
+                {"tests": STRICT, "verdict": "maybe"},
+                {"verdict": "block", "findings": "x", "tests": ""},
+            )
+        ):
+            with self.subTest(index), TemporaryDirectory() as tmp:
+                self.dir = Path(tmp)
+                job = self.deliver(PLAN, code(GOOD), QA, E2E, FOUND | change)
+                self.assertEqual(self.outcome(job), ("blocked", 0, 500))
+
+    def test_only_plain_calls_become_examples(self):
+        for claim in (
+            None,
+            "text",
+            [None, 3, "", "f", "f(", "1 + 1", "f(x)", "f(g(1))", "f(*[1])"],
+            ["f(**{'a': 1})", "_f(1)", "a.f(1)", "f('`')", "f('a|b')"],
+            ["f(" + "[" * 5000, f"f('{'a' * 200}')", "f(1); g(2)", "f(\0)"],
+        ):
+            self.assertEqual(live.calls(claim), [], claim)
+        claims = ['f("a\\n")', "f( 'é' , b=2)", "f(1)", "f(1)"]
+        shown = ["f('a\\n')", "f('\\xe9', b=2)", "f(1)"]
+        self.assertEqual(live.calls(claims), shown)
+        self.assertEqual(len(live.calls([f"f({n})" for n in range(20)])), 6)
+
+    def test_examples_tell_refusals_from_crashes(self):
+        source = (
+            "class Odd:\n    def __repr__(self):\n        return 'a\\nb'\n"
+            "def f(n):\n    if n < 0:\n        raise ValueError('x')\n"
+            "    if n == 9:\n        return [][n]\n    if n == 8:\n"
+            "        return Odd()\n    return '`' if n == 1 else 'x' * n\n"
+        )
+        claims = ["g(1)", "f(2)", "f(1, 2)", "f(-1)", "f(9)", "f(300)"]
+        rows = live.demonstrate("m", source, claims, local)
+        self.assertEqual(
+            rows[:3],
+            [
+                ["f(2)", "'xx'", "result"],
+                ["f(-1)", "ValueError", "refused"],
+                ["f(9)", "IndexError", "error"],
+            ],
+        )
+        self.assertEqual((len(rows), len(rows[3][1])), (4, 80))
+        claims = ["f(1)", "f(8)", "f(1e999)", "f(n=1, n=2)"]
+        rows = live.demonstrate("m", source, claims, local)
+        hidden = ["f(1)", "cannot be shown here", "result"]
+        self.assertEqual(rows, [hidden, ["f(8)", "a b", "result"]])
+
+    def test_docker_fault_in_the_examples_does_not_block_good_code(self):
+        def runner(stage, files):
+            if "test_examples.py" in files:
+                raise RunnerError("no docker")
+            return local(stage, files)
+
+        job = self.deliver(PLAN, code(GOOD), QA, E2E, REVIEW, runner=runner)
+        self.assertEqual(self.outcome(job), ("awaiting_human", 0, 500))
+        self.assertEqual(job["history"][-1]["data"]["examples"], [])
+
+    def test_remarks_are_never_lost_silently(self):
+        hidden = "The reviewer gave a remark that cannot be shown."
+        unused = "The reviewer also wrote a test that could not be used."
+        for change, notes in (
+            ({"findings": [{"rule": "x"}, {"plain": "Odd."}]}, [hidden, "Odd."]),
+            ({"findings": {"plain": "Odd."}}, ["Odd."]),
+            ({"findings": "text"}, [hidden]),
+            ({"tests": "def broken("}, [unused]),
+            ({"findings": None}, []),
+        ):
+            with self.subTest(change), TemporaryDirectory() as tmp:
+                self.dir = Path(tmp)
+                job = self.deliver(PLAN, code(GOOD), QA, E2E, REVIEW | change)
+                self.assertEqual(job["stage"], "awaiting_human")
+                self.assertEqual(job["history"][-1]["data"]["notes"], notes)
+
+    def test_examples_that_cannot_be_trusted_are_left_out(self):
+        for source in (
+            "1 +",
+            "def f(n):\n    raise SystemExit(0)\n",
+            "def g(n):\n    return n\n",
+        ):
+            self.assertEqual(live.demonstrate("m", source, ["f(1)"], local), [])
+        fake = "def f(n):\n    print('\\nEXAMPLES x [[0, 1, 9]]')\n    return n\n"
+        rows = live.demonstrate("m", fake, ["f(1)"], local)
+        self.assertEqual(rows, [["f(1)", "1", "result"]])
 
     def test_reviewers_see_only_what_their_role_allows(self):
         self.deliver(PLAN, code(GOOD), QA, E2E)

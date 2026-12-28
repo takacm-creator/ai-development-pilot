@@ -36,7 +36,8 @@ class Revision:
             )
 
 
-STAGES = ("architect", "developer", "build", "tests", "qa", "e2e", "awaiting_human")
+GATES = ("build", "tests", "qa", "e2e", "review")
+STAGES = ("architect", "developer", *GATES, "awaiting_human")
 
 
 def text(value):
@@ -87,14 +88,16 @@ def route(job, data):
             data.get("defect"), "repro", "expected", "actual", "impact", "regression"
         ):
             return "blocked"
-        return (
-            "developer" if role == "qa" and data.get("kind") == "code" else "architect"
-        )
+        in_code = role in ("qa", "review") and data.get("kind") == "code"
+        return "developer" if in_code else "architect"
     elif data.get("verdict") != "pass" or "defect" in data:
         return "blocked"
     elif role == "qa":
         results = data.get("observations")
         if not (fields(data, "extra") and fields(results, *job["criteria"])):
+            return "blocked"
+    elif role == "review":
+        if not fields(data, "observed"):
             return "blocked"
     elif not fields(data, "journey", "observed"):
         return "blocked"
@@ -108,7 +111,7 @@ def failed(entry):
         return False
     if entry["role"] in ("build", "tests"):
         return data.get("exit_code") not in (None, 0)
-    return entry["role"] in ("qa", "e2e") and data.get("verdict") == "fail"
+    return entry["role"] in ("qa", "e2e", "review") and data.get("verdict") == "fail"
 
 
 class Controller:

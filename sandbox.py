@@ -30,7 +30,7 @@ def command(role, image, name):
         "pilot-[a-z0-9]+", name
     ):
         raise ValueError("Expected pinned Python image and pilot name")
-    if role not in ("architect", "developer", "build", "tests", "qa", "e2e"):
+    if role not in ("architect", "developer", "build", "tests", "qa", "e2e", "review"):
         raise ValueError("Not a supported stage")
     task = (
         ["-c", SCREEN]

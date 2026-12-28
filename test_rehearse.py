@@ -37,10 +37,11 @@ class RehearsalTests(unittest.TestCase):
                     "tests",
                     "qa",
                     "e2e",
+                    "review",
                 ],
             )
             exercise(Path(tmp), runner)
-            self.assertEqual(len(seen), 9)
+            self.assertEqual(len(seen), 10)
 
     def test_runner_fault_blocks_without_a_correction(self):
         def runner(role, files):
