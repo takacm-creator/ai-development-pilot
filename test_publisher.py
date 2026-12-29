@@ -14,6 +14,7 @@ import worker
 from models import ModelError, Reply
 from publisher import OWNER, Refused
 from test_live import BAD, E2E, FOUND, GOOD, PLAN, QA, REVIEW, code, local, suite
+from test_spec import HEAD, ROWS
 
 BASE = "b" * 40
 OPEN = {"state": "open", "merged_at": None}
@@ -632,6 +633,119 @@ class ExchangeTests(unittest.TestCase):
         rights = {"contents": "write", "issues": "write", "pull_requests": "write"}
         wanted = {"repository_ids": [publisher.REPO_ID], "permissions": rights}
         self.assertEqual(sent, [wanted])
+
+    def give_table(self, rows=ROWS):
+        self.github.issues[12]["body"] += f"\r\n{HEAD}{rows}".replace("\n", "\r\n")
+
+    def test_table_of_the_owner_is_checked_and_shown(self):
+        self.give_table()
+        self.intake()
+        replies = [PLAN, code(BAD), code(GOOD), QA, E2E, REVIEW]
+        self.assertTrue(self.work(*replies))
+        (found,) = self.dirs["outbox"].glob("*.json")
+        self.assertEqual(json.loads(found.read_text())["corrections"], 1)
+        self.deliver()
+        body = self.github.posts[-1][1]["body"]
+        row = "| `is_valid_prefix_length(True)` | Result: `False` | Result: `False` |\n"
+        self.assertIn(row, body)
+        self.assertIn("The code was run for all 3 rows, and every row matches.", body)
+        self.assertIn("There are no other examples.", body)
+        self.assertNotIn("> |", body)
+        self.assertIn("| Your table of expected results | all rows match |", body)
+
+    def test_result_that_contradicts_the_table_is_not_published(self):
+        self.give_table()
+        job, good, found = self.finished()
+        rows = good["actual"]
+        for actual in (
+            None,
+            [],
+            rows[:2],
+            [*rows[:2], ["True", "result"]],
+            [*rows[:2], ["False", "refused"]],
+            [*rows[:2], ["` @all", "result"]],
+            [*rows[:2], "x"],
+        ):
+            with self.subTest(actual), self.assertRaises(Refused):
+                publisher.verify(job, good | {"actual": actual})
+        found.write_text(json.dumps({k: v for k, v in good.items() if k != "actual"}))
+        self.assertEqual(self.deliver(), 0)
+        self.assertEqual(self.github.posts, [])
+
+    def test_unusable_table_stops_before_any_model_is_called(self):
+        self.give_table("| `f(1)` | five |\n")
+        self.intake()
+        self.assertFalse(self.work())
+        self.assertEqual(self.deliver(), 0)
+        (comment,) = self.github.comments
+        self.assertIn(publisher.STOPS["table"][0], comment["body"])
+        self.assertIn("Detail: `row 1: this is not a plain value`", comment["body"])
+
+    def test_pull_request_shows_what_the_code_gave_and_not_the_table(self):
+        self.give_table()
+        self.intake()
+        given = [["(True)", "result"], ["(False)", "result"], ["(False)", "result"]]
+        with patch.object(worker.live, "compare", lambda *_: {"actual": given}):
+            self.assertTrue(self.work(PLAN, code(GOOD), QA, E2E, REVIEW))
+        self.deliver()
+        body = self.github.posts[-1][1]["body"]
+        self.assertIn("(24)` | Result: `True` | Result: `(True)` |\n", body)
+
+    def test_job_whose_table_was_never_checked_is_reported(self):
+        self.give_table()
+        self.intake()
+        with patch.object(worker.live, "compare", lambda *_: {}):
+            self.assertFalse(self.work(PLAN, code(GOOD), QA, E2E, REVIEW))
+        self.assertEqual(self.deliver(), 0)
+        (comment,) = self.github.comments
+        self.assertIn(publisher.STOPS["fault"][0], comment["body"])
+
+    def test_wrong_table_is_named_when_the_developer_changes_nothing(self):
+        self.give_table("| `is_valid_prefix_length(24)` | `False` |\n")
+        self.intake()
+        self.assertFalse(self.work(PLAN, code(GOOD), code(GOOD)))
+        self.assertEqual(self.deliver(), 0)
+        (comment,) = self.github.comments
+        self.assertIn(publisher.STOPS["expected"][0], comment["body"])
+        self.assertIn("should give False but gives True", comment["body"])
+
+    def test_wrong_table_is_named_when_the_developer_goes_back(self):
+        """The first version fits the rules, the second one only the wrong table."""
+        self.give_table("| `is_valid_prefix_length(True)` | `True` |\n")
+        self.intake()
+        self.assertFalse(self.work(PLAN, code(GOOD), code(BAD), QA, code(GOOD)))
+        self.assertEqual(self.deliver(), 0)
+        (comment,) = self.github.comments
+        self.assertIn(publisher.STOPS["expected"][0], comment["body"])
+        self.assertIn("should give True but gives False", comment["body"])
+
+    def test_table_is_not_blamed_when_it_already_matched(self):
+        """The second version fits the table, fails QA and is sent again."""
+        self.give_table("| `is_valid_prefix_length(24)` | `True` |\n")
+        self.intake()
+        wrong = code(
+            GOOD.replace("return", "return not"), FAILS.replace("fail()", "id()")
+        )
+        self.assertFalse(self.work(PLAN, wrong, code(BAD), QA, code(BAD)))
+        self.assertEqual(self.deliver(), 0)
+        (comment,) = self.github.comments
+        self.assertIn(publisher.STOPS["unusable"][0], comment["body"])
+
+    def test_remark_keeps_its_spaces_and_shows_a_cut(self):
+        self.assertEqual(worker.clean("'a  b'\n\tx `y`|"), "'a  b'  x 'y'/")
+        cut = worker.clean("x" * 301)
+        self.assertEqual((len(cut), cut[-4:]), (300, "x..."))
+
+    def test_wrong_table_is_named_when_corrections_are_used_up(self):
+        self.give_table("| `is_valid_prefix_length(24)` | `False` |\n")
+        self.intake()
+        versions = [code(GOOD), code(GOOD + "#"), code(GOOD + "##")]
+        self.assertFalse(self.work(PLAN, *versions))
+        self.assertEqual(self.deliver(), 0)
+        (comment,) = self.github.comments
+        self.assertIn(publisher.STOPS["expected"][0], comment["body"])
+        detail = "Detail: `is_valid_prefix_length(24) should give False but gives True`"
+        self.assertIn(detail, comment["body"])
 
     def test_every_kind_of_example_is_named(self):
         job, result, _ = self.finished()

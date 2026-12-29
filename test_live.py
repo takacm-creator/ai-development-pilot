@@ -215,6 +215,7 @@ class DeliveryTests(unittest.TestCase):
         job = self.deliver(PLAN, code(GOOD), QA, E2E, REVIEW, runner=runner)
         self.assertEqual(self.outcome(job), ("awaiting_human", 0, 500))
         self.assertEqual(job["history"][-1]["data"]["examples"], [])
+        self.assertEqual(job["history"][-1]["data"]["notes"], [live.NO_EXAMPLES])
 
     def test_remarks_are_never_lost_silently(self):
         hidden = "The reviewer gave a remark that cannot be shown."

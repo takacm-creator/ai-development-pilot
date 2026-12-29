@@ -42,12 +42,27 @@ Two programs exchange files in `/srv/pilot` and run under separate accounts:
 | AI models and Docker | no | yes |
 | Writes | `inbox` | `outbox` |
 
-1. The owner writes an issue with exactly one line `Module: name` and adds the label `ai-ready`. The issue, every edit of its text or title, and the label must all come from the owner's account.
+1. The owner writes an issue with exactly one line `Module: name` and adds the label `ai-ready`. The issue, every edit of its text or title, and the label must all come from the owner's account. The issue should have a table of expected results, see below.
 2. The publisher saves the requirement and the current `main` commit to the inbox.
 3. The worker runs one job at a time through the five roles. A blocked job is not repeated. Its full reason stays in `~/pilot-state/jobs/<job>/blocked.txt`, and the outbox gets a fixed reason code. The publisher turns that code into one comment on the issue. If the build check refused every version for what it uses, the comment lists what is not allowed and says when a new attempt would probably stop as well. To allow another attempt, change the issue text, for example by adding a sentence. That starts a new job with its own limit of US$0.40, still within the total.
 4. The publisher checks the result against its own copy of the job, checks the issue again on GitHub and opens a pull request that adds exactly two new files. It never changes an existing file and has no merge action. The ruleset on `main` enforces that separately.
 5. GitHub runs all tests again on its own machines (`.github/workflows/tests.yml`), and the import check again for AI pull requests. This does not depend on what the `hermes` account reported. The publisher's token has no permission for workflow files, so an AI pull request cannot weaken this check.
 6. The pull request shows the owner's request, the example calls with their real results, and remarks that the reviewer could not prove. The owner compares the examples with the request, waits for the green tick, approves and merges, which closes the issue. Text from a model appears only as short plain ASCII inside code spans.
+
+### Table of expected results
+
+```
+| Call | Expected |
+|---|---|
+| `compact_vlans([5, 6])` | `'5-6'` |
+| `compact_vlans([])` | ValueError |
+```
+
+The owner approves this table before any code exists. After the developer's own tests, the tests stage runs every row against the module. Value and type must match exactly, and `ValueError` or `TypeError` means that the call must be refused with that error or a more specific kind of it. A call whose arguments do not fit the function is a wrong row. A wrong row goes back to the developer and uses a correction. The publisher reads the table again from its own copy of the job, refuses a result that does not match, and shows expected and actual results side by side.
+
+The table has 1 to 12 rows with one plain call each, literal values only, and no vertical bar inside a cell. It needs an empty line before and after it, because GitHub shows a line that touches the table as another row. It may not be inside a quote or written as HTML. An issue may not contain any other table, because a typing mistake would otherwise switch the check off unnoticed. An unusable table stops the job before a model is called. An issue without a table still works, and its pull request says so. The developer sees the table as part of the requirement, so it does not replace the independent tests: code could match the rows and be wrong elsewhere.
+
+`spec.py` checks a draft before the owner sees it. It needs a reference solution, which only tests the table and stays out of the issue. It prints a link without the label `ai-ready`; adding the label is the owner's approval.
 
 Changing the text of a labelled issue starts a new job. When an issue is closed, changed or loses its label, the publisher sets the old job aside as `.withdrawn`, so a job that has not started will not run. A job that is already running finishes, but its result is not published. Reopening an issue continues a job that was set aside. If that job already led to a pull request, only a changed text starts new work. Two open issues cannot use the same module name; the second is refused. The publisher trusts the `hermes` account to report the gates honestly; it does not run the tests again. Anyone who controls that account could therefore open a misleading pull request, but could not merge it.
 
@@ -58,7 +73,7 @@ Order for an update that changes what the two programs exchange:
 1. Stop `pilot-worker.timer` and let a running job finish.
 2. Wait until the publisher has handled every finished job. It refuses results in an older format.
 3. Change the App permission and, if GitHub asks for it, accept it for the installation.
-4. Update `~/pilot-worker`, but keep its timer stopped.
+4. Update `~/pilot-worker`, but keep its timer stopped. If `CAP` changed, store the same value in the ledger with `UPDATE cap SET cap = ...`. Otherwise every job stops with "This ledger has a different ceiling".
 5. Install the publisher and check one clean run.
 6. Start `pilot-worker.timer`.
 

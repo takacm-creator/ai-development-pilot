@@ -15,6 +15,7 @@ from pathlib import Path
 
 import live
 from models import Purse
+from publisher import Refused, table
 from workflow import GATES, Blocked, failed
 
 
@@ -43,10 +44,14 @@ def load(path):
     return job if usable else None
 
 
+TABLE = "stopped: the table cannot be used: "
+
+
 def clean(note):
     """Reduce model text to one line that cannot leave a Markdown code span."""
-    line = " ".join(note.split()).replace("`", "'").replace("|", "/")
-    return re.sub(r"[^ -~]", "?", line)[:300]
+    line = " ".join(note.splitlines()).replace("\t", " ").strip()
+    line = re.sub(r"[^ -~]", "?", line.replace("`", "'").replace("|", "/"))
+    return line if len(line) <= 300 else line[:297] + "..."
 
 
 def forbidden(history):
@@ -58,6 +63,8 @@ def forbidden(history):
 
 def reason(report, summary):
     """Return a fixed code for the owner, and the reviewer's remark for a doubt."""
+    if summary.startswith(TABLE):
+        return "table", clean(summary.removeprefix(TABLE))
     if not report or not report["history"]:
         known = {"stopped: budget exhausted": "limit", "stopped: expired": "time"}
         return known.get(summary, "fault"), ""
@@ -69,9 +76,20 @@ def reason(report, summary):
         return "limit", ""
     if time.time() >= report["deadline"]:
         return "time", ""
-    if error == live.REPEATED and forbidden(report["history"]):
-        return "forbidden", ""
+    if error == live.REPEATED:
+        if forbidden(report["history"]):
+            return "forbidden", ""
+        again = last["data"].get("candidate")
+        gate = [
+            entry
+            for entry in report["history"]
+            if failed(entry) and (not again or entry["revision"]["candidate"] == again)
+        ][-1]
+        if gate["data"].get("mismatch"):
+            return "expected", clean(gate["data"]["mismatch"])
     if failed(last) and report["corrections"] >= 2:
+        if last["data"].get("mismatch"):
+            return "expected", clean(last["data"]["mismatch"])
         refused = last["role"] == "build" and forbidden(report["history"])
         return ("forbidden" if refused else "corrections"), ""
     technical = error.startswith(("runner:", "model:")) and "JSON" not in error
@@ -101,6 +119,13 @@ def result(job, report, files):
     last = report["history"][-1]
     if last["role"] != GATES[-1]:
         raise ValueError("this job ended without a final review")
+    (actual,) = (
+        entry["data"].get("actual", [])
+        for entry in report["history"][-len(GATES) :]
+        if entry["role"] == "tests"
+    )
+    if len(actual) != len(table(job["spec"])):
+        raise ValueError("the table was not checked, perhaps by an older version")
     review, notes = last["data"], [clean(note) for note in last["data"]["notes"]]
     if len(notes) > 3:
         notes[2:] = [f"{len(notes) - 2} more remarks are not shown here."]
@@ -115,6 +140,7 @@ def result(job, report, files):
         "corrections": report["corrections"],
         "spent": report["spent"],
         "examples": review["examples"],
+        "actual": actual,
         "notes": notes,
     }
 
@@ -150,6 +176,8 @@ def work(path, job, outbox, state, purse, runner, **options):
         files = store.load(live.Revision(**report["revision"]))
         if report["stage"] == "awaiting_human":
             done = result(job, report, files)
+    except Refused as error:
+        report, summary = None, f"{TABLE}{error}"
     except Blocked as reason:
         summary = f"stopped: {reason}"
         if str(reason) == "stage unavailable":
