@@ -1,0 +1,1045 @@
+"""Check jobs that change a project, from the owner's issue to the pull request.
+
+GitHub, Docker and the models are stand-ins. Nothing is sent and nothing is paid.
+"""
+
+import base64
+import hashlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tarfile
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import project
+import publisher
+import worker
+from models import ModelError, Purse, Reply
+from publisher import OWNER, Refused
+from test_publisher import FakeGitHub
+
+BASE = "b" * 40
+FILES = {
+    ".github/workflows/tests.yml": "on: push\n",
+    "AGENTS.md": "Rules\n",
+    "Dockerfile": "FROM scratch\n",
+    "package.json": "{}\n",
+    "src/lib/shop.ts": "export const a = 1;\n",
+    "src/pages/index.astro": "<p>1</p>\n",
+    "tests/unit/shop.test.ts": "test one\n",
+}
+BODY = "Show a discount.\r\n\r\nMay change: src, tests\r\n"
+NEW = {"src/lib/shop.ts": "export const a = 2;\n", "tests/unit/new.test.ts": "x\n"}
+NODE = "\u2139 tests {0}\n\u2139 pass {0}\n\u2139 fail 0\n"
+PLAY = "\n  {0} passed (2.0s)\n"
+WRITTEN = {"verdict": "written", "unit": "qa unit", "browser": "qa browser"}
+PASS = {"verdict": "pass", "notes": []}
+
+
+def tree():
+    return {name: ("100644", text.encode()) for name, text in FILES.items()}
+
+
+def packed(files, extra=()):
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w:gz") as tar:
+        for name, data in [(n, d) for n, (_, d) in files.items()] + list(extra):
+            info = tarfile.TarInfo(f"owner-repo-abc/{name}")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return out.getvalue()
+
+
+class ProjectGitHub(FakeGitHub):
+    """Adds the project's own tree to the stand-in, and calculates real tree names."""
+
+    def __init__(self):
+        super().__init__()
+        self.issues = {
+            5: {
+                "number": 5,
+                "title": "Show a discount",
+                "body": BODY,
+                "state": "open",
+                "user": {"id": OWNER},
+                "labels": [{"name": "ai-ready"}],
+            }
+        }
+        self.files, self.kind = tree(), "blob"
+        self.commits[BASE]["tree"]["sha"] = project.tree_hash(self.files)
+        self.packed = packed(self.files)
+
+    def archive(self, sha):
+        return self.packed
+
+    def get(self, path, missing=False):
+        if path.startswith("git/trees/"):
+            rows = [
+                {"path": n, "mode": m, "type": self.kind, "sha": publisher.git_hash(d)}
+                for n, (m, d) in self.files.items()
+            ]
+            return {"truncated": False, "tree": rows}
+        return super().get(path, missing)
+
+    def post(self, path, **data):
+        if path == "git/trees":
+            self.posts.append((path, data))
+            files = dict(self.files)
+            for entry in data["tree"]:
+                if "content" in entry:
+                    text = entry["content"].encode()
+                    files[entry["path"]] = (entry["mode"], text)
+                else:
+                    del files[entry["path"]]
+            return {"sha": project.tree_hash(files), "tree": []}
+        return super().post(path, **data)
+
+
+class FakeDocker:
+    """Answers with prepared outcomes. The last one of each kind is repeated."""
+
+    def __init__(self, **outcomes):
+        self.outcomes = {"build": [(0, "")], "unit": [], "browser": []} | outcomes
+        self.built, self.closed, self.extra = [], 0, False
+        self.first = {"unit": NODE.format(4), "browser": PLAY.format(4)}
+
+    def __call__(self, name):
+        self.name = name
+        return self
+
+    def _next(self, kind, usual):
+        if kind in self.first:  # The approved commit, before any change.
+            log = self.first.pop(kind)
+            return int("fail 1" in log), log
+        waiting = self.outcomes[kind]
+        return waiting.pop(0) if waiting else usual
+
+    def build(self, folder, parts=project.PARTS):
+        names = {p.relative_to(folder).as_posix() for p in folder.rglob("*.*")}
+        self.built.append(names)
+        self.extra = any("/extra-" in name for name in names)
+        return self._next("build", (0, ""))
+
+    def workshop(self):
+        return "workshop"
+
+    def hand_over(self, folder):
+        assert folder.is_dir()
+
+    def unit(self):
+        return self._next("unit", (0, NODE.format(6 if self.extra else 4)))
+
+    def browser(self):
+        return self._next("browser", (0, PLAY.format(5 if self.extra else 4)))
+
+    def close(self):
+        self.closed += 1
+
+
+class ProjectTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.dirs = {}
+        for name in ("inbox", "outbox", "state", "receipts"):
+            self.dirs[name] = self.root / name
+            self.dirs[name].mkdir()
+        self.purse = Purse(self.root / "purse.sqlite", 4_900_000)
+        self.github, self.said, self.prompts = ProjectGitHub(), [], []
+        self.docker = FakeDocker()
+
+    def intake(self):
+        problems = publisher.intake(
+            self.github,
+            self.dirs["inbox"],
+            self.said.append,
+            receipts=self.dirs["receipts"],
+        )
+        self.assertEqual(problems, 0, self.said)
+        return sorted(self.dirs["inbox"].glob("[0-9]*.json"))
+
+    def work(self, *edits, replies=(WRITTEN, PASS)):
+        """Run one job. Each edit is what the agent does in one round."""
+        edits, waiting = list(edits), list(replies)
+
+        def agent(prompt, folder, image, purse, label):
+            self.prompts.append(prompt)
+            edit = edits.pop(0)
+            if isinstance(edit, Exception):
+                raise edit
+            if callable(edit):
+                edit(folder)
+                return 300
+            for name, text in edit.items():
+                target = folder / name
+                if text is None:
+                    target.unlink()
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(text.encode())
+            return 300
+
+        def ask(model, prompt, purse, label):
+            self.prompts.append(prompt)
+            reply = waiting.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return Reply(reply, 100, 1.0)
+
+        with patch("builtins.print"):
+            done = worker.run_next(
+                *(self.dirs[name] for name in ("inbox", "outbox", "state")),
+                self.purse,
+                None,
+                load=project.load,
+                work=project.work,
+                docker=self.docker,
+                ask=ask,
+                agent=agent,
+            )
+        self.assertEqual((edits, waiting), ([], []), "not everything was used")
+        self.assertEqual(self.docker.closed, 1)
+        return done
+
+    def deliver(self):
+        return publisher.deliver(
+            self.github,
+            *(self.dirs[name] for name in ("inbox", "outbox", "receipts")),
+            self.said.append,
+        )
+
+    def stopped(self):
+        """Deliver a stopped job and return its comment."""
+        self.assertEqual(self.deliver(), 0, self.said)
+        self.assertEqual(self.github.pulls, [])
+        (comment,) = self.github.comments
+        return comment["body"]
+
+    def test_tree_name_is_the_one_of_git(self):
+        files = {
+            "a.txt": ("100644", b"1"),
+            "a/b.txt": ("100755", b"2"),
+            "a-b": ("100644", b""),
+            "a/c/d.bin": ("100644", bytes(range(256))),
+        }
+        env = dict(os.environ, GIT_DIR=str(self.root / "git"))
+
+        def git(*words, data=None):
+            done = subprocess.run(
+                ["git", *words], env=env, input=data, capture_output=True, check=True
+            )
+            return done.stdout.decode().strip()
+
+        git("init", "-q", "--bare")
+        for name, (mode, data) in files.items():
+            if name == "a.txt" or name != "a":
+                sha = git("hash-object", "-w", "--stdin", data=data)
+                self.assertEqual(sha, publisher.git_hash(data))
+                git("update-index", "--add", "--cacheinfo", f"{mode},{sha},{name}")
+        self.assertEqual(project.tree_hash(files), git("write-tree"))
+
+    def test_issue_becomes_a_pull_request(self):
+        self.assertEqual(len(self.intake()), 1)
+        self.assertTrue(self.work(NEW))
+        self.assertEqual(self.deliver(), 0, self.said)
+        (pull,) = self.github.pulls
+        body = next(d["body"] for p, d in self.github.posts if p == "pulls")
+        for text in (
+            "Closes #5.",
+            "> Show a discount.",
+            "| `src/lib/shop.ts` | changed |",
+            "| `tests/unit/new.test.ts` | new |",
+            "No existing test was changed.",
+            "| Tests of the project | 4 passed (before: 4) |",
+            "| Extra tests by a second AI model | 3 passed |",
+            "Corrections used: 0 of 2. Estimated model cost: US$0.0005.",
+        ):
+            self.assertIn(text, body)
+        self.assertNotIn("May change", body)
+        sent = next(d["tree"] for p, d in self.github.posts if p == "git/trees")
+        self.assertEqual([e["path"] for e in sent], sorted(NEW))
+        commit = self.github.commits[pull["head"]["sha"]]
+        self.assertEqual(commit["parents"], [{"sha": BASE}])
+        # The approved commit was built first, without the change.
+        self.assertNotIn("tests/unit/new.test.ts", self.docker.built[0])
+        self.assertIn("tests/unit/new.test.ts", self.docker.built[1])
+        self.assertFalse([n for n in self.docker.built[1] if "/extra-" in n])
+        self.assertIn("src, tests", self.prompts[0])
+        self.assertNotIn("This is a correction", self.prompts[0])
+        for word in ("skipped", "Fewer tests"):
+            self.assertNotIn(word, body)
+        # Only the log and the result stay on the server.
+        (folder,) = self.dirs["state"].iterdir()
+        kept = sorted(p.name for p in folder.iterdir())
+        self.assertEqual(kept, ["closed", "log.txt", "result.json", "started"])
+
+    def test_pull_request_warns_about_weaker_tests(self):
+        less = [(0, "\u2139 pass 2\n\u2139 fail 0\n\u2139 skipped 3\n")]
+        self.docker = FakeDocker(unit=less)
+        self.intake()
+        changed = {"tests/unit/shop.test.ts": "test one\nmore\n"}
+        self.assertTrue(self.work(NEW | changed))
+        self.assertEqual(self.deliver(), 0, self.said)
+        body = next(d["body"] for p, d in self.github.posts if p == "pulls")
+        for text in (
+            "**Existing tests were changed.**",
+            "- `tests/unit/shop.test.ts`: 0 lines removed, 1 lines added",
+            "| Tests of the project | 2 passed (before: 4) |",
+            "**Fewer tests passed than before this change.**",
+            "**Tests that were skipped: 3.**",
+        ):
+            self.assertIn(text, body)
+
+    def test_a_file_cannot_take_the_place_of_a_folder(self):
+        (path,) = self.intake()
+        job = json.loads(path.read_text(encoding="utf-8"))
+        for changes in (
+            {"src": "x"},
+            {"tests/unit": "x"},
+            {"tests/unit/shop.test.ts/x": "x"},
+            {"src/new": "x", "src/new/a.ts": "x"},
+            {"src/new/a.ts": "x", "src/new": "x"},
+            {"src/lib/shop.ts": None, "src/lib/shop.ts/a.ts": "x"},
+            {"tests/UNIT": "x"},
+        ):
+            with self.subTest(changes), self.assertRaisesRegex(Refused, "replace"):
+                publisher.allowed(job, changes)
+        with self.assertRaisesRegex(Refused, "other case"):
+            publisher.allowed(job, {"src/Lib/new.ts": "x"})
+
+    def test_names_of_protected_files_and_tests(self):
+        for name in (
+            "npm-shrinkwrap.json",
+            "bun.lockb",
+            "yarn.lock",
+            "package.yaml",
+            "Containerfile",
+            "web.dockerfile",
+            "vitest.workspace.ts",
+            "docker-compose.dev.yml",
+            "docker-compose-prod.yml",
+            "biome.json",
+            "pnpm-lock.yaml",
+            "nginx.conf",
+            "tsconfig.app.json",
+        ):
+            self.assertTrue(publisher.GUARDED.search(f"src/{name}"), name)
+        for name in ("Clock.astro", "blocks.json", "clock.yaml", "scroll-lock/a.ts"):
+            self.assertFalse(publisher.GUARDED.search(f"src/{name}"), name)
+            self.assertFalse(project.UNREAD.search(f"src/{name}"), name)
+        for name in (
+            "shop-test.mjs",
+            "shop_test.mjs",
+            "test-shop.mjs",
+            "A.Test.ts",
+            "e2e/a.ts",
+            "spec/a.ts",
+            "cypress/a.js",
+            "Tests/a.ts",
+        ):
+            self.assertTrue(publisher.TESTS.search(f"src/{name}"), name)
+        for name in ("latest.ts", "contest/a.ts", "attest.astro"):
+            self.assertFalse(publisher.TESTS.search(f"src/{name}"), name)
+
+    def test_issues_of_one_project_are_done_one_after_the_other(self):
+        second = self.github.issues[5] | {"number": 6, "title": "Second"}
+        self.github.issues[6] = second
+        (path,) = self.intake()
+        self.assertIn("issue 6: not accepted: it waits until issue 5", self.said[-1])
+        self.work(NEW)
+        self.assertEqual(self.intake(), [path])
+        self.deliver()
+        self.assertEqual(self.intake(), [path])
+        self.assertIn("until the open pull request is merged", self.said[-1])
+        self.github.pulls[0]["state"] = "closed"
+        del self.github.issues[5]
+        with patch.object(self.github, "pulls", []):
+            (path,) = self.intake()
+        self.assertTrue(path.name.startswith("6-"))
+
+    def test_scope_line_is_checked(self):
+        for line, reason in (
+            ("", "exactly one line"),
+            ("May change: src\nMay change: tests", "exactly one line"),
+            ("May change: .", "not usable"),
+            ("May change: /src", "not usable"),
+            ("May change: src/../..", "not usable"),
+            ("May change: src, , tests", "not usable"),
+            ("May change: .github", "not usable"),
+            ("May change: Dockerfile", "is protected"),
+            ("May change: src, package.json", "is protected"),
+            ("May change: AGENTS.md", "is protected"),
+            ("May change: node_modules/astro", "is protected"),
+        ):
+            issue = {"title": "T", "body": f"Text\n\n{line}\n"}
+            with self.subTest(line), self.assertRaisesRegex(Refused, reason):
+                publisher.scope(issue)
+        body = "Text\r\n\r\nMay change: `src/`, tests/unit/a.test.ts\r\n"
+        found = publisher.scope({"title": "T", "body": body})
+        self.assertEqual(found["paths"], ["src", "tests/unit/a.test.ts"])
+
+    def test_forbidden_changes_are_refused_on_both_sides(self):
+        (path,) = self.intake()
+        job = json.loads(path.read_text(encoding="utf-8"))
+        for changes, reason in (
+            ({}, "1 to 40 files"),
+            ({f"src/{n}.ts": "x" for n in range(41)}, "1 to 40 files"),
+            ({"README.md": "x"}, "outside"),
+            ({"srcx/a.ts": "x"}, "outside"),
+            ({"../src/a.ts": "x"}, "file name"),
+            ({"src//a.ts": "x"}, "file name"),
+            ({"src/a b.ts": "x"}, "file name"),
+            ({"src/`a`.ts": "x"}, "file name"),
+            ({"src/.env": "x"}, "file name"),
+            ({"tests/package.json": "x"}, "protected"),
+            ({"tests/vitest.config.ts": "x"}, "protected"),
+            ({"src/pnpm-lock.yaml": "x"}, "protected"),
+            ({"src/lib/Shop.ts": "x"}, "other case"),
+            ({"tests/unit/shop.test.ts": None}, "is a test"),
+            ({"tests/unit/shop.test.ts": " \n"}, "become empty"),
+            ({"src/a.ts": "\u00e4" * 50_000}, "too large"),
+            ({"src/none.ts": None}, "does not exist"),
+            ({"src/a.ts": "a\0"}, "not text"),
+            ({"src/a.ts": "\ud800"}, "not valid text"),
+            ({"src/a.ts": 1}, "not text"),
+            ({"src/a.ts": "x" * 250_001}, "too large"),
+        ):
+            with self.subTest(str(changes)[:60]):
+                self.assertRaisesRegex(Refused, reason, publisher.allowed, job, changes)
+        publisher.allowed(job, {"src/pages/index.astro": None, "src/[id].astro": "x"})
+
+    def test_download_must_equal_the_commit(self):
+        for change, reason in (
+            (lambda g: g.files.pop("AGENTS.md"), None),
+            (lambda g: setattr(g, "packed", packed({})), "not complete"),
+            (
+                lambda g: setattr(
+                    g, "packed", packed(g.files | {"AGENTS.md": ("100644", b"other")})
+                ),
+                "differs",
+            ),
+            (lambda g: setattr(g, "kind", "commit") or g.link(), "links"),
+        ):
+            github = ProjectGitHub()
+            github.link = lambda g=github: g.files.update(l=("120000", b"/etc"))
+            change(github)
+            if reason:
+                with self.assertRaisesRegex(Refused, reason):
+                    publisher.snapshot(github, BASE)
+            else:
+                self.assertNotIn("AGENTS.md", publisher.snapshot(github, BASE)["files"])
+
+    def test_faked_results_are_not_published(self):
+        self.intake()
+        self.work(NEW)
+        (found,) = self.dirs["outbox"].glob("*.json")
+        good = json.loads(found.read_text(encoding="utf-8"))
+        gates = good["passed"]
+        for change, reason in (
+            ({"candidate": "c" * 40}, "a gate is missing"),
+            (
+                {"candidate": "c" * 40, "passed": [[g, "c" * 40] for g, _ in gates]},
+                "does not match the tested files",
+            ),
+            ({"candidate": "x"}, "candidate"),
+            ({"passed": gates[:-1]}, "a gate is missing"),
+            ({"changes": NEW | {".github/workflows/x.yml": "x"}}, "file name"),
+            ({"changes": NEW | {"Dockerfile": "x"}}, "protected"),
+            ({"counts": good["counts"] | {"tests": 0}}, "number of tests"),
+            ({"counts": good["counts"] | {"tests": True}}, "number of tests"),
+            ({"counts": good["counts"] | {"skipped": -1}}, "number of tests"),
+            ({"counts": {"tests": 4, "browser": 4, "qa": 1}}, "number of tests"),
+            ({"changes": {"tests/unit": "x"}}, "replace a file or folder"),
+            ({"notes": ["`x`"]}, "remarks"),
+            ({"spent": -1}, "cost"),
+            ({"base": "c" * 40}, "another base"),
+        ):
+            found.write_text(json.dumps(good | change), encoding="utf-8")
+            self.github.comments.clear()
+            with self.subTest(change):
+                self.assertEqual(self.deliver(), 0)
+                self.assertEqual((self.github.pulls, self.github.refs), ([], {}))
+                (comment,) = self.github.comments  # The owner learns the reason.
+                self.assertIn(publisher.STOPS["refused"][0], comment["body"])
+                self.assertRegex(comment["body"], reason)
+            (receipt,) = self.dirs["receipts"].glob("*.json")
+            receipt.unlink()
+
+    def test_refused_result_does_not_block_the_project(self):
+        self.intake()
+        self.work(NEW)
+        self.deliver()
+        self.github.pulls[0]["state"] = "closed"  # By the owner, without a merge.
+        self.github.issues[5]["body"] = BODY.replace("discount.", "discount!")
+        self.github.issues[6] = self.github.issues[5] | {"number": 6, "body": BODY}
+        with patch.object(self.github, "pulls", []):
+            self.intake()
+        self.docker = FakeDocker()
+        self.assertTrue(self.work(NEW))  # The same files as in the closed one.
+        self.assertEqual(self.deliver(), 0, self.said)
+        (comment,) = self.github.comments
+        self.assertIn("the owner closed the pull request", comment["body"])
+        with patch.object(self.github, "pulls", []):
+            names = [path.name for path in self.intake()]
+        self.assertTrue(any(name.startswith("6-") for name in names), names)
+
+    def test_second_pull_request_of_an_issue_only_waits(self):
+        self.intake()
+        self.work(NEW)
+        head = {"ref": "ai/issue-5-000000000000", "sha": "0" * 40}
+        self.github.pulls.append({"head": head, "state": "open", "merged_at": None})
+        self.assertEqual(self.deliver(), 0)
+        self.assertEqual(self.github.comments, [])
+        self.assertFalse(list(self.dirs["receipts"].iterdir()))
+        self.github.pulls.clear()
+        self.assertEqual(self.deliver(), 0, self.said)
+        self.assertEqual(len(self.github.pulls), 1)
+
+    def test_reopened_issue_waits_and_starts_from_the_new_main(self):
+        first = self.github.issues[5]
+        self.intake()
+        self.github.issues = {6: first | {"number": 6}}
+        self.intake()  # Withdraws 5 and still sees it as busy.
+        (path,) = self.intake()
+        self.assertTrue(path.name.startswith("6-"))
+        self.github.issues[5] = first
+        self.assertEqual(self.intake(), [path])
+        del self.github.issues[6]
+        self.intake()
+        moved = "e" * 40
+        self.github.commits[moved] = self.github.commits[BASE]
+        real = self.github.get
+
+        def get(address, missing=False):
+            if address == "branches/main":
+                return {"commit": {"sha": moved}}
+            return real(address, missing)
+
+        with patch.object(self.github, "get", get):
+            # A finished result belongs to its old base, so that job stays as it is.
+            name = next(self.dirs["inbox"].glob("5-*.withdrawn")).stem + ".json"
+            (self.dirs["outbox"] / name).write_text("{}")
+            (path,) = self.intake()
+            self.assertEqual(json.loads(path.read_text("utf-8"))["base"], BASE)
+            (self.dirs["outbox"] / name).unlink()
+            path.replace(path.with_suffix(".withdrawn"))
+            (path,) = self.intake()
+        self.assertTrue(path.name.startswith("5-"))
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["base"], moved)
+
+    def test_changed_issue_is_not_published(self):
+        self.intake()
+        self.work(NEW)
+        self.github.issues[5]["body"] += "More"
+        self.deliver()
+        self.assertIn("the issue changed", self.said[-1])
+
+    def test_failing_check_goes_back_with_its_report(self):
+        fixed = {"src/lib/shop.ts": "export const a = 3;\n"}
+        self.docker = FakeDocker(browser=[(1, "SHOP IS BROKEN")])
+        self.intake()
+        self.assertTrue(self.work(NEW, fixed))
+        self.assertIn("SHOP IS BROKEN", self.prompts[1])
+        self.assertIn("This is a correction", self.prompts[1])
+        (found,) = self.dirs["outbox"].glob("*.json")
+        done = json.loads(found.read_text(encoding="utf-8"))
+        self.assertEqual(done["corrections"], 1)
+        self.assertEqual(done["changes"], NEW | fixed)
+
+    def test_protected_file_can_be_put_back(self):
+        self.intake()
+        bad = NEW | {"package.json": "{1}\n"}
+        self.assertTrue(self.work(bad, {"package.json": FILES["package.json"]}))
+        self.assertIn("package.json is protected", self.prompts[1])
+        self.assertEqual(self.docker.built[1].isdisjoint({"x"}), True)
+
+    def test_three_failures_stop_the_job(self):
+        self.docker = FakeDocker(unit=[(1, "no")] * 3)
+        self.intake()
+        rounds = [{"src/lib/shop.ts": f"{n}\n"} for n in range(3)]
+        self.assertFalse(self.work(*rounds, replies=()))
+        body = self.stopped()
+        self.assertIn(publisher.STOPS["corrections"][0], body)
+        self.assertIn("Detail: `The tests fail.`", body)
+
+    def test_same_files_again_stop_the_job(self):
+        self.docker = FakeDocker(unit=[(1, "no")])
+        self.intake()
+        self.assertFalse(self.work(NEW, {}, replies=()))
+        self.assertIn(publisher.STOPS["unusable"][0], self.stopped())
+
+    def test_run_without_tests_is_no_success(self):
+        self.docker = FakeDocker(unit=[(0, "nothing here")] * 3)
+        self.intake()
+        rounds = [{"src/lib/shop.ts": f"{n}\n"} for n in range(3)]
+        self.assertFalse(self.work(*rounds, replies=()))
+        self.assertIn("ran no test", self.stopped())
+
+    def test_tester_may_correct_its_own_test(self):
+        self.docker = FakeDocker(unit=[(0, NODE.format(4)), (1, "WRONG TEST")])
+        self.intake()
+        replies = [WRITTEN, WRITTEN | {"verdict": "test", "unit": "better"}, PASS]
+        self.assertTrue(self.work(NEW, replies=replies))
+        self.assertIn("WRONG TEST", self.prompts[2])
+
+    def test_mistake_found_by_the_tester_goes_back(self):
+        self.docker = FakeDocker(unit=[(0, NODE.format(4)), (1, "FOUND IT")])
+        self.intake()
+        replies = [WRITTEN, WRITTEN | {"verdict": "code"}, PASS]
+        fixed = {"src/lib/shop.ts": "export const a = 3;\n"}
+        self.assertTrue(self.work(NEW, fixed, replies=replies))
+        self.assertIn("FOUND IT", self.prompts[3])
+        self.assertIn("qa unit", self.prompts[3])
+
+    def test_extra_tests_must_really_run(self):
+        self.docker = FakeDocker(unit=[(0, NODE.format(4)), (0, NODE.format(4))])
+        self.intake()
+        replies = [WRITTEN, WRITTEN | {"verdict": "test"}, PASS]
+        self.assertTrue(self.work(NEW, replies=replies))
+
+    def test_reviewer_can_stop_but_not_overrule(self):
+        self.intake()
+        block = {"verdict": "block", "notes": ["The `total` is | wrong."]}
+        rounds = [{"src/lib/shop.ts": f"{n}\n"} for n in range(3)]
+        replies = [WRITTEN, block, block, block]
+        self.assertFalse(self.work(*rounds, replies=replies))
+        body = self.stopped()
+        self.assertIn(publisher.STOPS["doubt"][0], body)
+        self.assertIn("Its remark: `The 'total' is / wrong.`", body)
+
+    def test_doubt_is_shown_when_the_developer_changes_nothing(self):
+        self.intake()
+        block = {"verdict": "block", "notes": ["The limit is wrong."]}
+        self.assertFalse(self.work(NEW, {}, replies=[WRITTEN, block]))
+        body = self.stopped()
+        self.assertIn(publisher.STOPS["doubt"][0], body)
+        self.assertIn("The limit is wrong.", body)
+
+    def test_reviewer_always_gets_the_whole_change(self):
+        self.intake()
+        big = {"src/a.json": "x" * (project.CHANGE + 1)}
+        self.assertTrue(self.work(NEW | big, {"src/a.json": "ok\n"}))
+        self.assertIn("too large for the code review", self.prompts[1])
+        self.assertIn("+export const a = 2;", self.prompts[-1])
+
+    def test_question_fits_and_names_what_is_missing(self):
+        files = {f"src/{n:03}.ts": ("100644", b"y" * 9000) for n in range(40)}
+        files |= {"src/z.ts": ("100644", "\u20ac".encode() * 3000)}
+        files |= {"yarn.lock": ("100644", b"LOCKED"), "a.png": ("100644", b"\xff")}
+        text = project.fill(project.REVIEW, files, ["src/z.ts"], spec="s", diff="d")
+        self.assertLess(len(text.encode()), 131_071)
+        self.assertGreater(len(text.encode()), 100_000)
+        self.assertIn("=== src/z.ts\n\u20ac", text)
+        self.assertRegex(text, r"not shown: a\.png, .*src/039\.ts, yarn\.lock")
+        self.assertNotIn("LOCKED", text)
+        with self.assertRaises(project.Stop):
+            project.fill(project.REVIEW, files, [], spec="s", diff="d" * 125_000)
+
+    def test_line_endings_are_part_of_the_shown_change(self):
+        found = project.difference(tree(), {"AGENTS.md": "Rules\r\n"})
+        self.assertIn("+Rules\r", found)
+
+    def test_files_of_the_tester_stay_out_of_the_change(self):
+        self.intake()
+
+        def copy_test(folder):
+            for name, text in NEW.items():
+                (folder / name).write_bytes(text.encode())
+            (folder / names["unit"]).write_text("copied")
+
+        def remove_test(folder):
+            (folder / names["unit"]).unlink()
+
+        names = {"unit": "tests/unit/extra-00000000.test.ts"}
+        fixed = SimpleNamespace(hex="0" * 32)
+        with patch.object(project.uuid, "uuid4", lambda: fixed):
+            job = project.Job(
+                project.load(self.intake()[0]), self.root / "j", None, None
+            )
+            self.assertEqual(job.names["unit"], names["unit"])
+            folder = self.root / "copy"
+            project.lay_out(folder, tree())
+            copy_test(folder)
+            with self.assertRaisesRegex(Refused, "belongs to the tester"):
+                job.changes(folder)
+            remove_test(folder)
+            self.assertEqual(job.changes(folder), NEW)
+
+    def test_unusable_answers_stop_the_job(self):
+        for replies in (
+            [{"verdict": "written"}],
+            [WRITTEN, {"verdict": "fine", "notes": []}],
+            [WRITTEN, {"verdict": "pass"}],
+        ):
+            self.setUp()
+            self.intake()
+            with self.subTest(replies):
+                self.assertFalse(self.work(NEW, replies=replies))
+                self.assertIn(publisher.STOPS["unusable"][0], self.stopped())
+
+    def test_technical_faults_and_limits_have_their_own_reason(self):
+        for edit, why in (
+            (ModelError("no answer", None), "fault"),
+            (project.RunnerError("not in its container"), "fault"),
+            (project.OverBudget("full", 0), "limit"),
+        ):
+            self.setUp()
+            self.intake()
+            with self.subTest(why):
+                self.assertFalse(self.work(edit, replies=()))
+                self.assertIn(publisher.STOPS[why][0], self.stopped())
+
+    def test_project_that_does_not_build_is_not_the_agents_fault(self):
+        self.docker = FakeDocker(build=[(1, "registry is down")])
+        self.intake()
+        self.assertFalse(self.work(replies=()))
+        self.assertIn(publisher.STOPS["fault"][0], self.stopped())
+
+    def test_project_with_failing_tests_is_not_the_agents_fault(self):
+        self.docker.first["unit"] = "\u2139 pass 3\n\u2139 fail 1\n"
+        self.intake()
+        self.assertFalse(self.work(replies=()))
+        body = self.stopped()
+        self.assertIn(publisher.STOPS["fault"][0], body)
+        self.assertIn("Before any change: The tests fail.", body)
+
+    def test_budget_of_one_job_is_kept(self):
+        self.intake()
+        with patch.object(project, "BUDGET", project.AGENT_RESERVE - 1):
+            self.assertFalse(self.work(replies=()))  # Not even the agent starts.
+        self.assertIn(publisher.STOPS["limit"][0], self.stopped())
+        self.setUp()
+        self.intake()
+        with patch.object(project, "BUDGET", project.AGENT_RESERVE):
+            self.assertFalse(self.work(NEW, replies=()))
+        self.assertIn(publisher.STOPS["limit"][0], self.stopped())
+
+    def test_interrupted_job_is_not_paid_twice(self):
+        (path,) = self.intake()
+        folder = self.dirs["state"] / path.stem
+        folder.mkdir()
+        (folder / "started").write_text("")
+        with patch("builtins.print"):
+            done = project.work(
+                path,
+                project.load(path),
+                self.dirs["outbox"],
+                self.dirs["state"],
+                self.purse,
+                docker=self.fail,
+            )
+        self.assertFalse(done)
+        self.assertIn(publisher.STOPS["fault"][0], self.stopped())
+
+    def test_killed_run_is_cleaned_up_by_its_name(self):
+        state = self.dirs["state"]
+        folder = state / "5-abc"  # Its issue may be closed by now.
+        project.lay_out(folder / "copy", tree())
+        (folder / "started").write_text("pilot-5-abc")
+        (folder / "result.json").write_text("{}")
+        with patch("builtins.print"):
+
+            def not_ready(name):
+                raise project.RunnerError("Docker is not available")
+
+            project.sweep(state, not_ready)
+            self.assertFalse((folder / "closed").exists())
+            project.sweep(state, self.docker)
+            project.sweep(state, self.docker)
+        self.assertEqual((self.docker.name, self.docker.closed), ("pilot-5-abc", 1))
+        self.assertFalse((folder / "copy").exists())
+        self.assertTrue((folder / "result.json").exists())
+
+    def test_failed_clean_up_is_tried_again_and_blocks_nothing(self):
+        self.intake()
+        real = self.docker.close
+
+        def broken():
+            real()
+            raise project.RunnerError("something may be left")
+
+        with patch.object(self.docker, "close", broken):
+            self.assertTrue(self.work(NEW))
+        (folder,) = self.dirs["state"].iterdir()
+        self.assertFalse((folder / "closed").exists())
+        project.sweep(self.dirs["state"], self.docker)
+        self.assertTrue((folder / "closed").exists())
+
+    def test_very_deep_folders_do_not_stop_the_clean_up(self):
+        self.intake()
+        calls = []
+
+        def rmtree(folder, **_):
+            raise RecursionError
+
+        def run(command, **more):
+            calls.append(command[:3])
+            return SimpleNamespace(returncode=0)
+
+        with (
+            patch.object(project.shutil, "rmtree", rmtree),
+            patch.object(project.subprocess, "run", run),
+        ):
+            self.assertTrue(self.work(NEW))
+        self.assertIn(["rm", "-rf", "--"], calls)
+        self.assertEqual(self.deliver(), 0, self.said)
+        self.assertEqual(len(self.github.pulls), 1)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs Linux")
+    def test_really_deep_folder_is_deleted(self):
+        # In its own process, because it changes the working directory. Not in bash:
+        # that needs many minutes for such a deep path.
+        script = (
+            "import os\nos.mkdir('copy')\nos.chdir('copy')\n"
+            "for _ in range(3000):\n    os.mkdir('d')\n    os.chdir('d')\n"
+        )
+        command = [sys.executable, "-c", script]
+        subprocess.run(command, cwd=self.root, check=True, timeout=60)
+        self.assertTrue(project.tidy(self.root))
+        self.assertFalse((self.root / "copy").exists())
+
+    def test_paid_but_rejected_run_is_counted(self):
+        self.intake()
+
+        def pay(folder):
+            self.purse.settle(self.purse.reserve("x", 100_000), 5_800)
+            raise project.RunnerError("not accepted")
+
+        self.assertFalse(self.work(pay, replies=()))
+        (note,) = self.dirs["state"].glob("*/blocked.txt")
+        self.assertIn("spent 5800u$", note.read_text(encoding="utf-8"))
+
+    def test_deleted_picture_fits_into_the_review(self):
+        files = {"src/a.png": ("100644", b"\xff\x00" * 40_000)}
+        files |= {"src/b.json": ("100644", b"1" * 90_000)}
+        text = project.difference(files, dict.fromkeys(files))
+        self.assertIn("(deleted) src/a.png: 80000 bytes, not shown", text)
+        self.assertIn("(deleted) src/b.json: 90000 bytes, not shown", text)
+        self.assertLess(len(text), 200)
+
+    def test_finished_job_survives_a_failed_hand_over(self):
+        self.intake()
+        real, calls = publisher.write, []
+
+        def full(path, data):
+            calls.append(path)
+            if path.parent == self.dirs["outbox"]:
+                raise OSError("disk full")
+            real(path, data)
+
+        with patch.object(publisher, "write", full), self.assertRaises(OSError):
+            self.work(NEW)
+        self.docker.closed = 1  # The second run needs no Docker and no model.
+        self.assertTrue(self.work(replies=()))
+        self.assertEqual(self.deliver(), 0, self.said)
+        self.assertEqual(len(self.github.pulls), 1)
+
+    def test_clean_up_goes_on_after_an_error(self):
+        words = []
+
+        def run(self, command, **_):
+            words.append(command[:2])
+            raise project.RunnerError("no answer")
+
+        with (
+            patch.object(project, "ready"),
+            patch.object(project, "quiet", lambda _: ""),
+            patch.object(project.Docker, "_run", run),
+            patch("builtins.print"),
+            self.assertRaisesRegex(project.RunnerError, "may be left"),
+        ):
+            project.Docker("pilot-1-a").close()
+        self.assertEqual(
+            words,
+            [
+                ["network", "rm"],
+                ["rmi", "-f"],
+                ["image", "prune"],
+                ["builder", "prune"],
+            ],
+        )
+
+    def test_full_disk_ends_a_step(self):
+        cleared, usage = [], SimpleNamespace(free=1)
+        with (
+            patch.object(project.shutil, "disk_usage", lambda _: usage),
+            self.assertRaisesRegex(project.RunnerError, "disk"),
+            project.guarded(lambda: cleared.append(1)),
+        ):
+            project.time.sleep(1.5)
+        self.assertTrue(cleared)
+
+    def test_changed_job_file_is_not_used(self):
+        (path,) = self.intake()
+        job = json.loads(path.read_text(encoding="utf-8"))
+        data = base64.b64encode(b"x").decode()
+        for files in (
+            job["files"] | {"AGENTS.md": ["100644", data]},
+            job["files"] | {"../x": ["100644", data]},
+        ):
+            with self.assertRaises(ValueError):
+                project.originals(job | {"files": files})
+
+    def test_generated_folders_are_ignored(self):
+        self.intake()
+        made = {
+            "node_modules/.vite/x.js": "x",
+            "dist/index.html": "x",
+            ".astro/types.d.ts": "x",
+            ".git/config": "[core]\nfsmonitor = rm\n",
+        }
+        self.assertTrue(self.work(NEW | made))
+        (found,) = self.dirs["outbox"].glob("*.json")
+        changes = json.loads(found.read_text(encoding="utf-8"))["changes"]
+        self.assertEqual(changes, NEW)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs Linux")
+    def test_links_to_the_server_are_never_read(self):
+        secret = self.root / "secret"
+        secret.write_text("KEY")
+        for name, make in (
+            ("src/a.ts", lambda p: p.symlink_to(secret)),
+            ("src/lib/shop.ts", lambda p: (p.unlink(), p.symlink_to(secret))),
+            ("src/more", lambda p: p.symlink_to(self.root)),
+            ("src/pipe", os.mkfifo),
+        ):
+            folder = self.root / f"copy-{hashlib.sha256(name.encode()).hexdigest()}"
+            project.lay_out(folder, tree())
+            make(folder / name)
+            job = {"files": FILES, "paths": ["src"]}
+            with self.subTest(name), self.assertRaisesRegex(Refused, "normal file"):
+                project.collect(job, folder, tree())
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs Linux")
+    def test_rights_do_not_depend_on_the_umask(self):
+        before = os.umask(0o077)
+        self.addCleanup(os.umask, before)
+        folder = self.root / "rights"
+        project.lay_out(folder, {"a/b/c.sh": ("100755", b""), "a/d": ("100644", b"")})
+        modes = [
+            (folder / name).stat().st_mode & 0o777
+            for name in ("", "a", "a/b", "a/b/c.sh", "a/d")
+        ]
+        self.assertEqual(modes, [0o755, 0o755, 0o755, 0o755, 0o644])
+
+    def test_agent_must_have_worked_in_a_closed_container(self):
+        folder = self.root / "copy"
+        host = {
+            "NetworkMode": "none",
+            "Privileged": False,
+            "PidMode": "",
+            "IpcMode": "private",
+            "CapDrop": ["ALL"],
+            "CapAdd": ["CAP_CHOWN", "CAP_SETUID"],
+        }
+        work = {
+            "Type": "bind",
+            "Source": str(folder),
+            "Destination": project.WORK,
+            "RW": True,
+        }
+        skills = {"Type": "bind", "Destination": project.SKILLS, "RW": False}
+        good = {
+            "HostConfig": host,
+            "Mounts": [work, skills],
+            "Config": {"Env": ["PATH=/bin", "NODE_VERSION=26"]},
+        }
+        self.assertEqual(project.objection(good, folder), "")
+        for change, reason in (
+            ({"HostConfig": host | {"NetworkMode": "bridge"}}, "network"),
+            ({"HostConfig": host | {"Privileged": True}}, "rights"),
+            ({"HostConfig": host | {"PidMode": "host"}}, "rights"),
+            ({"HostConfig": host | {"IpcMode": "host"}}, "rights"),
+            ({"HostConfig": host | {"CapDrop": None}}, "rights"),
+            ({"HostConfig": host | {"CapAdd": ["SYS_ADMIN"]}}, "rights"),
+            ({"HostConfig": host | {"Devices": [{}]}}, "rights"),
+            ({"Mounts": [skills]}, "does not have the project"),
+            ({"Mounts": [work, skills | {"RW": True}]}, "can reach"),
+            ({"Mounts": [work, skills | {"Destination": "/run"}]}, "can reach /run"),
+            ({"Mounts": [work, work | {"Source": "/home/hermes"}]}, "can reach"),
+            ({"Config": {"Env": ["OPENROUTER_API_KEY=x"]}}, "secret"),
+        ):
+            with self.subTest(change):
+                self.assertIn(reason, project.objection(good | change, folder))
+
+        def look(*answers):
+            """Run the watcher once per answer of `docker inspect`."""
+            seen, left, stop = {}, list(answers), SimpleNamespace()
+            stop.is_set, stop.wait = lambda: not left, lambda _: None
+
+            def quiet(words):
+                return left.pop(0) if "inspect" in words else "c1\n"
+
+            with patch.object(project, "quiet", quiet):
+                project.watch("image", folder, seen, stop)
+            return seen
+
+        self.assertEqual(look(json.dumps([good])), {"c1": ""})
+        self.assertEqual(look(None, json.dumps([good])), {"c1": ""})
+        self.assertEqual(look(None, "[]"), {"c1": "it was not checked"})
+
+    def test_containers_must_really_be_gone(self):
+        for answers, seconds, wanted in (
+            (["", ""], 30, True),
+            (["c1\n", "", ""], 30, True),
+            ([None, "c1\n", "c1\n", "c1\n", "c1\n", ""], 30, True),
+            ([None], 0, False),
+            (["c1\n"], 0, False),
+        ):
+            left = list(answers)
+
+            def quiet(words, left=left):
+                return left.pop(0) if words[0] == "ps" else ""
+
+            with (
+                patch.object(project, "quiet", quiet),
+                patch.object(project.time, "sleep", lambda _: None),
+            ):
+                self.assertEqual(project.emptied("name=x", seconds), wanted)
+
+    def test_test_counts_of_the_usual_programs(self):
+        for log, wanted in (
+            (NODE.format(4), 4),
+            ("# pass 900\n" + NODE.format(4), 4),
+            ("# tests 4\n# pass 3\n# fail 1\n", 3),
+            (PLAY.format(12), 12),
+            ("\x1b[32m  4 passed\x1b[39m\x1b[2m (3.1s)\x1b[22m\n", 4),
+            ("      Tests  7 passed (7)\n", 7),
+            ("      Tests  1 failed | 6 passed (7)\n", 6),
+            ("all good", 0),
+        ):
+            self.assertEqual(project.count(log), wanted, log)
+        for log, wanted in (
+            ("\u2139 skipped 2\n", 2),
+            ("  1 skipped\n  4 passed (2.0s)\n", 1),
+            ("      Tests  7 passed | 2 skipped (9)\n", 2),
+            (NODE.format(4), 0),
+        ):
+            self.assertEqual(project.count(log, project.SKIPPED), wanted, log)
+
+    def test_one_broken_repository_does_not_stop_the_other(self):
+        served = []
+
+        def serve(key, place, exchange, receipts):
+            served.append((place.folder, exchange.name, receipts.name))
+            if not place.folder:
+                raise OSError
+            return 0
+
+        key = self.root / "key"
+        key.write_bytes(b"")
+        with patch.object(publisher, "serve", serve), patch("builtins.print"):
+            code = publisher.main(key, self.root / "x", self.root / "r")
+        self.assertEqual(code, 1)
+        self.assertEqual(served, [("", "x", "r"), ("webapp", "webapp", "webapp")])
+
+
+if __name__ == "__main__":
+    unittest.main()

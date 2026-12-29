@@ -1,5 +1,5 @@
 [Unit]
-Description=Run one waiting pilot job through the five AI roles
+Description=Run one waiting AI job
 
 [Service]
 Type=oneshot
@@ -7,6 +7,8 @@ WorkingDirectory=%h/pilot-worker
 # IMAGE and PATH. PATH must include the directory of the hermes command.
 EnvironmentFile=%h/.config/pilot-worker.env
 ExecStart=/usr/bin/python3 -B worker.py ${IMAGE} /srv/pilot %h/pilot-state/jobs %h/pilot-state/purse.sqlite
-TimeoutStartSec=4500
+# A job starts no AI call after one hour. Its last call and checks need more time.
+TimeoutStartSec=9000
+TimeoutStopSec=300
 MemoryMax=4G
 UMask=0027

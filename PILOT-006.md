@@ -83,6 +83,34 @@ A blocked job is normally retried by changing the issue text. An operator who re
 
 The worker runs from its own checkout in `~/pilot-worker` as a user service of `hermes`. Setup: write `IMAGE` (the pinned image digest) and `PATH` (including the directory of the `hermes` command) to `~/.config/pilot-worker.env`, copy the two `deploy/pilot-worker.*` files to `~/.config/systemd/user/`, and enable `pilot-worker.timer`. The account needs lingering enabled, so that its services run without a login.
 
+## Jobs that change a project
+
+`publisher.PROJECTS` lists the repositories. Each has its own token, its own folder below `/srv/pilot` and its own receipts. The pilot adds one module per issue as described above. A project with `change=True` is changed by `project.py` instead:
+
+1. The owner's issue needs one line such as `May change: src, tests`. Without it, or if it names a protected file, the job does not start. An AI can never change hidden files and folders such as `.github`, nor `AGENTS.md`, Docker and Compose files, `package.json`, lock files or the usual files for tool configuration. It cannot delete or empty a file that is recognised as a test by its name or folder. It can change one, and the pull request then says so.
+2. A project has one job at a time. The oldest issue comes first. The next one waits until the earlier job is done and its pull request is merged or closed. If the publisher does not accept a finished result, it says why on the issue, and the next job can start.
+3. The publisher downloads the approved commit, compares every file with its hash and puts all of it into the job. The worker still has no GitHub access.
+4. The worker builds the approved commit first and runs its tests, to compare the numbers later. Packages are downloaded only here, before any AI has written a file.
+5. Hermes edits a copy of the project. Its tools run in a container without network, key or Docker socket. The worker looks at every container it sees during the run and accepts the result only if network, rights, mounts and variable names are the expected ones. It looks once a second, so this is a second safeguard behind the configuration and not a proof.
+6. When every container of the agent is gone, the worker reads the change from the copy itself. It does not use the agent's summary. It refuses links, protected files, files outside the allowed folders, files that would replace a folder, and a change that is too large for the reviewer to read completely.
+7. It lays the files out in a fresh folder, builds the image, and runs the unit tests and then the browser tests against the finished website. A run in which no test was counted is a failure. The numbers come from the output of the test programs.
+8. A second model writes extra tests. They run together with the existing ones, but do not become part of the pull request. A third model reviews the change and can stop it. Both are told which files they do not see.
+9. The publisher checks the same rules again. GitHub must calculate the same tree that was tested.
+
+A failed check goes back to Hermes with its report, at most twice. A new model call starts only within the first hour and only if its reservation still fits into US$0.40. One call can cost more than its reservation, so this is not a hard limit. Each round of the agent has 15 minutes. A step that fills the server's disk is stopped, except while an image is built. After the job only the log, the costs and the result stay on the server. An interrupted job is not repeated. Before the worker looks for a project job, it removes what a killed run has left. It gets there only when the pilot itself has no job waiting.
+
+Known limits, found by the third review and to be fixed later:
+
+- If an issue is approved again with the same text after other changes were merged, its old result can be refused because of "another base". Change the text of the issue as well; that starts a new job.
+- After a killed run, a copy of the project or an unused image can stay on the server in rare cases.
+- A short error while GitHub is asked or a result is read can refuse a good result for good. The owner then finds a comment on the issue. Other errors of GitHub are tried again and appear only in the server's log.
+
+The project needs a Dockerfile with the parts `unit` (packages in `/app/node_modules`), `web` (port 8080, with `wget`) and `browser` (uses `BASE_URL`). It must copy the project files only after the packages are installed, and every later `RUN` needs `--network=none`. The worker does not check this, because only the owner can change the Dockerfile.
+
+Live jobs on 29 December 2026, with the lamp shop and without GitHub: a discount for larger orders, repeated after each larger change of this program. No correction, US$0.005 to US$0.006 and about 7 minutes each. Four browser tests that no model had seen passed every time. This is one small task.
+
+Still missing: a preview for the owner, checks for passwords and unsafe packages, and corrections on an open pull request.
+
 ## Model comparison
 
 `bench.py` scores each role on known answers: hidden tests for the developer and architect, and seeded defects plus correct code for QA and E2E. It resumes from its results file. Run it as a user service so that it does not need a connected client:

@@ -1,4 +1,7 @@
-"""Run the oldest waiting job through the five roles. No GitHub access.
+"""Run the oldest waiting job. No GitHub access.
+
+Jobs of the pilot go through the five roles in live.py, jobs of a project through
+project.py.
 
 The inbox is written by the publisher's account and is read-only here. A finished job
 is copied to the outbox. For a blocked job, the outbox gets a fixed reason code, and the
@@ -9,13 +12,16 @@ import hashlib
 import json
 import os
 import re
+import signal
 import sys
 import time
 from pathlib import Path
 
 import live
+import project
+from live import clean
 from models import Purse
-from publisher import Refused, table
+from publisher import PROJECTS, Refused, table
 from workflow import GATES, Blocked, failed
 
 
@@ -45,13 +51,6 @@ def load(path):
 
 
 TABLE = "stopped: the table cannot be used: "
-
-
-def clean(note):
-    """Reduce model text to one line that cannot leave a Markdown code span."""
-    line = " ".join(note.splitlines()).replace("\t", " ").strip()
-    line = re.sub(r"[^ -~]", "?", line.replace("`", "'").replace("|", "/"))
-    return line if len(line) <= 300 else line[:297] + "..."
 
 
 def forbidden(history):
@@ -193,7 +192,7 @@ def work(path, job, outbox, state, purse, runner, **options):
     return True
 
 
-def run_next(inbox, outbox, state, purse, runner, **options):
+def run_next(inbox, outbox, state, purse, runner, *, load=load, work=work, **options):
     """Work on one job. Return None when nothing usable is waiting."""
     for path in jobs(inbox, outbox, state):
         job = load(path)
@@ -214,7 +213,24 @@ def main(image, exchange, state, ledger):
         except BlockingIOError:
             return
         purse, runner = Purse(ledger, live.CAP), live.docker(image)
-        run_next(exchange / "inbox", exchange / "outbox", state, purse, runner)
+        for place in PROJECTS:
+            if place.change:
+                # systemd ends a slow job with SIGTERM. Leave normally, so that the
+                # containers are removed.
+                signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+                project.sweep(state / place.folder)
+            folder = exchange / place.folder
+            how = {"load": project.load, "work": project.work} if place.change else {}
+            done = run_next(
+                folder / "inbox",
+                folder / "outbox",
+                state / place.folder,
+                purse,
+                runner,
+                **how,
+            )
+            if done is not None:
+                return  # One job per run. The timer starts the next one.
 
 
 if __name__ == "__main__":

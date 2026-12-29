@@ -76,15 +76,7 @@ def run(role, image, files):
         raise ValueError("Oversized snapshot")
     name = "pilot-" + uuid.uuid4().hex
     args = command(role, image, name)
-    try:
-        info = subprocess.check_output(
-            DOCKER + ["info", "--format", "{{json .SecurityOptions}}"], timeout=10
-        )
-        rootless = "name=rootless" in json.loads(info)
-    except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
-        raise RunnerError("Docker is not available") from error
-    if not rootless:
-        raise RunnerError("Rootless Docker required")
+    ready()
     code, output = attached(args, payload, name)
     if code in (125, 126, 127):
         raise RunnerError(f"Docker could not run the job: exit {code}")
@@ -105,7 +97,20 @@ def remove(name):
     return True
 
 
-def attached(args, payload, name):
+def ready():
+    """Refuse to work with anything but rootless Docker."""
+    try:
+        info = subprocess.check_output(
+            DOCKER + ["info", "--format", "{{json .SecurityOptions}}"], timeout=10
+        )
+        rootless = "name=rootless" in json.loads(info)
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
+        raise RunnerError("Docker is not available") from error
+    if not rootless:
+        raise RunnerError("Rootless Docker required")
+
+
+def attached(args, payload, name, seconds=None):
     """Run with a wall clock and an output cap. Always remove an unfinished job."""
     proc = subprocess.Popen(
         args,
@@ -126,7 +131,7 @@ def attached(args, payload, name):
         except OSError:
             pass  # The job ended early; its exit code tells the story.
 
-    timer = threading.Timer(SECONDS, expire)
+    timer = threading.Timer(seconds or SECONDS, expire)
     feeder = threading.Thread(target=feed, daemon=True)
     finished = False
     try:

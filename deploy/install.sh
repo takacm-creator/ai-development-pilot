@@ -41,8 +41,12 @@ install -d -o root -g root -m 700 /etc/pilot-publisher
 [ "$key" -ef "$installed" ] || install -o root -g root -m 600 "$key" "$installed"
 
 # Each account writes one directory and can only read the other.
-install -d -o pilot-publisher -g hermes -m 2750 /srv/pilot/inbox
-install -d -o hermes -g pilot-publisher -m 2750 /srv/pilot/outbox
+# The pilot uses /srv/pilot itself, every project a folder below it.
+install -d -o root -g root -m 755 /srv/pilot/webapp
+for place in /srv/pilot /srv/pilot/webapp; do
+    install -d -o pilot-publisher -g hermes -m 2750 "$place/inbox"
+    install -d -o hermes -g pilot-publisher -m 2750 "$place/outbox"
+done
 
 install -o root -g root -m 644 "$here/deploy/pilot-publisher.service" \
     "$here/deploy/pilot-publisher.timer" /etc/systemd/system/

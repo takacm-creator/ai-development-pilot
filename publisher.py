@@ -2,12 +2,16 @@
 
 This program holds the GitHub App key, so it runs under its own account from a
 root-owned copy. It has no AI, never runs candidate code, imports nothing from this
-repository and has no merge action. It only ever adds two new files on a new branch, or
-one comment on an issue whose job stopped.
+repository and has no merge action. It only ever makes a new branch with a pull request,
+or one comment on an issue whose job stopped. In the pilot a branch adds two new files. In
+a project it changes files, but only where the owner's issue allows it.
 """
 
 import ast
+import base64
+import difflib
 import hashlib
+import io
 import json
 import keyword
 import os
@@ -15,11 +19,12 @@ import re
 import signal
 import stat
 import sys
+import tarfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
-REPO = "takacm-creator/ai-development-pilot"
-REPO_ID = 1501959851
+LOGIN = "takacm-creator"
 OWNER = 285274377
 APP = "6304570"
 INSTALLATION = 195028433
@@ -36,9 +41,13 @@ KINDS = {
 }
 RETRY = (
     "To try again, change the text of this issue, for example by making a rule more"
-    " precise. That starts a new paid job of at most US$0.40."
+    " precise. That starts a new paid job, normally at most US$0.40."
 )
 STOPS = {
+    "refused": (
+        "The AI team finished, but the last safety check did not accept its result.",
+        RETRY,
+    ),
     "doubt": (
         "The AI code reviewer suspects a mistake but could not prove it with a test.",
         RETRY,
@@ -46,8 +55,8 @@ STOPS = {
     "table": (
         "The table of expected results cannot be used.",
         (
-            "Correct the table in this issue. That starts a new paid job of at most"
-            " US$0.40. The table needs the heads Call and Expected, and 1 to 12 rows"
+            "Correct the table in this issue. That starts a new paid job, normally at"
+            " most US$0.40. The table needs the heads Call and Expected, and 1 to 12 rows"
             " with one plain call and its result, or ValueError if it must be refused."
             " Leave an empty line before and after it."
         ),
@@ -57,7 +66,7 @@ STOPS = {
         (
             "Check this row first. If the table is wrong or contradicts a rule, correct"
             " the table. If the table is right, make the rule more precise. Either"
-            " change starts a new paid job of at most US$0.40."
+            " change starts a new paid job, normally at most US$0.40."
         ),
     ),
     "corrections": (
@@ -73,7 +82,7 @@ STOPS = {
             " If this issue needs one of these or something similar, a new attempt"
             " will probably stop as well. Otherwise the AI chose an unsuitable method,"
             " and a new attempt may work: change the text of this issue, which starts"
-            " a new paid job of at most US$0.40."
+            " a new paid job, normally at most US$0.40."
         ),
     ),
     "unusable": ("One of the AI roles gave an answer that could not be used.", RETRY),
@@ -89,7 +98,8 @@ STOPS = {
         "There was a technical problem, for example a model that did not answer.",
         (
             "The wording of this issue is not the cause. Adding a sentence starts a new"
-            " paid job of at most US$0.40. If that stops too, the server needs a check."
+            " paid job, normally at most US$0.40. If that stops too, the server needs a"
+            " check."
         ),
     ),
 }
@@ -100,8 +110,46 @@ EDITS = """query($owner: String!, $name: String!, $number: Int!) {
     } } } }"""
 
 
+@dataclass(frozen=True)
+class Project:
+    """One repository. Each has its own token, exchange folder and receipts."""
+
+    folder: str  # Below the exchange. Empty for the pilot itself.
+    repo: str
+    id: int
+    change: bool = False  # True: jobs change the existing project.
+
+
+PROJECTS = (
+    Project("", f"{LOGIN}/ai-development-pilot", 1501959851),
+    Project("webapp", f"{LOGIN}/ai-webapp-pilot", 1516811406, change=True),
+)
+CHANGE_GATES = ["build", "tests", "browser", "qa", "review"]
+COUNTED = {"tests", "browser", "qa", "tests_before", "browser_before", "skipped"}
+SNAPSHOT = 20_000_000  # Bytes of one project, unpacked.
+# No issue can open these for an AI: they decide what is installed, run and checked.
+GUARDED = re.compile(
+    r"(^|/)(\.[^/]*|node_modules|agents\.md|claude\.md"
+    r"|[^/]*(docker|container)file[^/]*|(docker-)?compose([.-][^/]*)?\.ya?ml"
+    r"|package\.(json5?|ya?ml)|npm-shrinkwrap\.json|[^/]*[.-]lock\.(json|ya?ml)"
+    r"|[^/]*\.lockb?|biome\.jsonc?"
+    r"|[^/]*\.(config|workspace)\.[^/]*|[^/]*\.conf|tsconfig[^/]*)(/|$)",
+    re.IGNORECASE,
+)
+PART = r"[A-Za-z0-9_@()\[\]+-][A-Za-z0-9_@()\[\]+.-]*"
+TESTS = re.compile(
+    r"(^|/)(tests?|__tests__|specs?|e2e|cypress|playwright)/"
+    r"|[._-](tests?|spec|cy)\.[^/]*$|(^|/)tests?[._-][^/]*$",
+    re.IGNORECASE,
+)
+
+
 class Refused(ValueError):
     """The issue or result does not meet the rules, so nothing is published."""
+
+
+class Waiting(Refused):
+    """Refused only for now. A later run tries the same result again."""
 
 
 def require(condition, reason):
@@ -113,25 +161,29 @@ def sha256(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def blob(text):
-    data = text.encode()
+def git_hash(data):
     return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def blob(text):
+    return git_hash(text.encode())
 
 
 class GitHub:
     """A short-lived token for one repository. Always revoked on exit."""
 
-    def __init__(self, key):
+    def __init__(self, key, project):
         import jwt
         import requests
 
+        self.repo = project.repo
         self.http = requests.Session()
         self.http.trust_env = False
         now = int(time.time())
         claim = {"iss": APP, "iat": now - 60, "exp": now + 240}
         self._sign_in(jwt.encode(claim, key, algorithm="RS256"))
         wanted = {
-            "repository_ids": [REPO_ID],
+            "repository_ids": [project.id],
             "permissions": {
                 "contents": "write",
                 "issues": "write",  # Only for a comment when a job stops.
@@ -170,16 +222,27 @@ class GitHub:
 
     def get(self, path, missing=False):
         reply = self.http.get(
-            f"{API}/repos/{REPO}/{path}", timeout=15, allow_redirects=False
+            f"{API}/repos/{self.repo}/{path}", timeout=15, allow_redirects=False
         )
         if missing and reply.status_code == 404:
             return None
         return self._json(reply)
 
+    def archive(self, sha):
+        """Download one commit. GitHub redirects to a host that gets no token."""
+        url = f"{API}/repos/{self.repo}/tarball/{sha}"
+        with self.http.get(url, timeout=60, stream=True) as reply:
+            reply.raise_for_status()
+            data = b""
+            for chunk in reply.iter_content(1 << 16):
+                data += chunk
+                require(len(data) <= SNAPSHOT, "the project is too large")
+        return data
+
     def post(self, path, **data):
         return self._json(
             self.http.post(
-                f"{API}/repos/{REPO}/{path}",
+                f"{API}/repos/{self.repo}/{path}",
                 json=data,
                 timeout=30,
                 allow_redirects=False,
@@ -188,7 +251,7 @@ class GitHub:
 
     def editors(self, number):
         """User ids of everyone who changed the issue text. None for unknown."""
-        owner, name = REPO.split("/")
+        owner, name = self.repo.split("/")
         values = {"owner": owner, "name": name, "number": number}
         reply = self._json(
             self.http.post(
@@ -215,9 +278,59 @@ def pages(github, path):
         page += 1
 
 
+def wording(issue):
+    """The owner's title and text, exactly as the worker gets them."""
+    body = (issue["body"] or "").replace("\r\n", "\n")
+    spec = f"{issue['title']}\n\n{body}\n"
+    require(len(spec) <= 20_000 and "\0" not in spec, "the issue is too long")
+    return spec
+
+
+def inside(path, places):
+    return any(path == place or path.startswith(f"{place}/") for place in places)
+
+
+def scope(issue):
+    """Read which folders or files of the project the owner opens for this issue."""
+    spec = wording(issue)
+    lines = re.findall(r"^May change: *(.+?) *$", spec, re.MULTILINE)
+    require(len(lines) == 1, "the issue needs exactly one line 'May change: folder'")
+    places = [part.strip(" `").rstrip("/") for part in lines[0].split(",")]
+    for place in places:
+        usable = re.fullmatch(f"{PART}(/{PART})*", place)
+        require(usable, "a folder after 'May change:' is not usable")
+        require(not GUARDED.search(place), f"{place} is protected")
+    return {"paths": places, "spec": spec}
+
+
+def snapshot(github, base):
+    """Return the tree and every file of one commit, each checked against its hash."""
+    tree = github.get(f"git/commits/{base}")["tree"]["sha"]
+    listed = github.get(f"git/trees/{tree}?recursive=1")
+    require(not listed["truncated"], "the project has too many files")
+    wanted = {e["path"]: e for e in listed["tree"] if e["type"] != "tree"}
+    kinds = {entry["mode"] for entry in wanted.values()}
+    require(kinds <= {"100644", "100755"}, "links and submodules are not supported")
+    files, size = {}, 0
+    with tarfile.open(fileobj=io.BytesIO(github.archive(base)), mode="r:gz") as tar:
+        for member in tar:
+            path = member.name.partition("/")[2]
+            if not member.isfile() or path not in wanted:
+                continue
+            size += member.size
+            require(size <= SNAPSHOT, "the project is too large")
+            data = tar.extractfile(member).read()
+            same = git_hash(data) == wanted[path]["sha"]
+            require(same, f"{path} differs from the commit")
+            files[path] = [wanted[path]["mode"], base64.b64encode(data).decode()]
+    require(set(files) == set(wanted), "the download is not complete")
+    return {"tree": tree, "files": files}
+
+
 def task(issue):
     """Read the requirement and the module name from an issue."""
-    body = (issue["body"] or "").replace("\r\n", "\n")
+    spec = wording(issue)
+    body = spec.partition("\n\n")[2]
     names = re.findall(r"^Module: *`?([^`\s]+)`? *$", body, re.MULTILINE)
     require(len(names) == 1, "the issue needs exactly one line 'Module: name'")
     module = names[0].removesuffix(".py")
@@ -228,8 +341,6 @@ def task(issue):
         and module not in sys.stdlib_module_names,
         "the module name is not usable",
     )
-    spec = f"{issue['title']}\n\n{body}\n"
-    require(len(spec) <= 20_000 and "\0" not in spec, "the issue is too long")
     return {"module": module, "spec": spec}
 
 
@@ -381,25 +492,58 @@ def read(path):
         raise Refused("the result cannot be read") from error
 
 
-def intake(github, inbox, say=print):
-    """Save approved issues and set withdrawn ones aside. Count unexpected errors."""
+def alone(github, inbox, receipts, number):
+    """Two changes of one project at the same time could contradict each other."""
+    for path in inbox.glob("[0-9]*.json"):
+        other = int(path.name.partition("-")[0])
+        busy = other != number and not (receipts / path.name).exists()
+        require(not busy, f"it waits until issue {other} is done")
+    for pull in pages(github, "pulls?state=open"):
+        found = re.match(r"ai/issue-(\d+)-", pull["head"]["ref"])
+        mine = not found or int(found[1]) == number
+        require(mine, "it waits until the open pull request is merged or closed")
+
+
+def outdated(github, path):
+    """Tell whether main has moved on since a job was written."""
+    job = json.loads(path.read_text(encoding="utf-8"))
+    return job["base"] != github.get("branches/main")["commit"]["sha"]
+
+
+def intake(github, inbox, say=print, receipts=None):
+    """Save approved issues and set withdrawn ones aside. Count unexpected errors.
+
+    The jobs of a project come with `receipts`. They are taken one at a time.
+    """
+    change = receipts is not None
     wanted, unsure = set(), set()
-    for found in list(pages(github, f"issues?labels={LABEL}&state=open")):
+    listed = list(pages(github, f"issues?labels={LABEL}&state=open"))
+    for found in sorted(listed, key=lambda issue: issue["number"]):
         if "pull_request" in found:
             continue
         number = found["number"]
         try:
-            work = task(approved(github, number))
+            work = (scope if change else task)(approved(github, number))
             path = inbox / f"{number}-{sha256(work['spec'])[:12]}.json"
-            unused(github, work["module"])
-            unclaimed(inbox, work["module"], number)
+            if not change:
+                unused(github, work["module"])
+                unclaimed(inbox, work["module"], number)
             wanted.add(path.name)
             aside = path.with_suffix(".withdrawn")
+            done = change and (receipts / path.name).exists()
+            if change and not done and not path.exists():
+                alone(github, inbox, receipts, number)
+                # Without a result, start again from the present state of main.
+                finished = os.path.lexists(inbox.parent / "outbox" / path.name)
+                if aside.exists() and not finished and outdated(github, aside):
+                    aside.unlink()
             if aside.exists():
                 aside.replace(path)
             if path.exists():
                 continue
             base = github.get("branches/main")["commit"]["sha"]
+            if change:
+                work |= snapshot(github, base)
             write(path, {"issue": number, "base": base, **work})
             say(f"issue {number}: accepted")
         except Refused as reason:
@@ -427,6 +571,81 @@ def same_job(job, result):
     require(result.get("spec") == sha256(job["spec"]), "another requirement")
 
 
+def finished(result, candidate, gates):
+    """Every gate passed on exactly this candidate, and the figures are plausible."""
+    require(result.get("stage") == "awaiting_human", "the job is not finished")
+    passed = [[gate, candidate] for gate in gates]
+    require(result.get("passed") == passed, "a gate is missing for these files")
+    corrections, cost = result.get("corrections"), result.get("spent")
+    require(type(corrections) is int and 0 <= corrections <= 2, "corrections")
+    require(type(cost) is int and 0 <= cost <= 1_000_000, "cost")
+    notes = result.get("notes")
+    require(
+        isinstance(notes, list)
+        and len(notes) <= 3
+        and all(plain(note, 300) for note in notes),
+        "the reviewer's remarks are not usable",
+    )
+
+
+def places(path):
+    """Yield the path as a file, and each folder above it as a folder."""
+    yield path, "file"
+    while "/" in path:
+        path = path.rpartition("/")[0]
+        yield path, "folder"
+
+
+def allowed(job, changes):
+    """Check a set of changes against the owner's issue. None deletes a file."""
+    require(isinstance(changes, dict) and 1 <= len(changes) <= 40, "1 to 40 files")
+    size, taken = 0, {}
+    for path in job["files"]:
+        taken |= {name.lower(): (name, kind) for name, kind in places(path)}
+    for path, source in changes.items():
+        usable = isinstance(path, str) and re.fullmatch(f"{PART}(/{PART})*", path)
+        shown = ascii(path)[:80]
+        require(usable and len(path) <= 200, f"the file name {shown} is not usable")
+        require(not GUARDED.search(path), f"{path} is protected")
+        require(inside(path, job["paths"]), f"{path} is outside the allowed folders")
+        for name, kind in places(path):
+            # In git, a file with the name of a folder would remove the whole folder.
+            known = taken.setdefault(name.lower(), (name, kind))
+            require(known[1] == kind, f"{path} would replace a file or folder")
+            require(known[0] == name, f"{path} exists in other case")
+        if source is None:
+            require(path in job["files"], f"{path} does not exist")
+            require(not TESTS.search(path), f"{path} is a test and must stay")
+            continue
+        require(isinstance(source, str) and "\0" not in source, f"{path} is not text")
+        emptied = path in job["files"] and TESTS.search(path) and not source.strip()
+        require(not emptied, f"{path} is a test and must not become empty")
+        try:
+            source.encode()
+        except UnicodeError as error:
+            raise Refused(f"{path} is not valid text") from error
+        size += len(json.dumps(source))  # As it is handed over, well below LIMIT.
+    require(size <= 250_000, "the change is too large")
+    return changes
+
+
+def verify_change(job, result):
+    same_job(job, result)
+    changes, candidate = allowed(job, result.get("changes")), result.get("candidate")
+    usable = isinstance(candidate, str) and re.fullmatch("[0-9a-f]{40}", candidate)
+    require(usable and candidate != job["tree"], "the candidate is not usable")
+    finished(result, candidate, CHANGE_GATES)
+    counts = result.get("counts")
+    require(
+        isinstance(counts, dict)
+        and set(counts) == COUNTED
+        and all(type(n) is int and 0 <= n < 10_000 for n in counts.values())
+        and all(counts[name] for name in COUNTED - {"skipped"}),
+        "the number of tests is missing",
+    )
+    return changes
+
+
 def verify(job, result):
     same_job(job, result)
     files, module = result.get("files"), job["module"]
@@ -443,13 +662,8 @@ def verify(job, result):
     except UnicodeError as error:
         raise Refused("the files are not valid text") from error
     require(result.get("candidate") == digest, "the files do not match the candidate")
-    require(result.get("stage") == "awaiting_human", "the job is not finished")
-    passed = [[gate, digest] for gate in GATES]
-    require(result.get("passed") == passed, "a gate is missing for these files")
-    corrections, cost = result.get("corrections"), result.get("spent")
-    require(type(corrections) is int and 0 <= corrections <= 2, "corrections")
-    require(type(cost) is int and 0 <= cost <= 1_000_000, "cost")
-    examples, notes = result.get("examples"), result.get("notes")
+    finished(result, digest, GATES)
+    examples = result.get("examples")
     require(
         isinstance(examples, list)
         and len(examples) <= 6
@@ -463,12 +677,6 @@ def verify(job, result):
             for row in examples
         ),
         "the examples are not usable",
-    )
-    require(
-        isinstance(notes, list)
-        and len(notes) <= 3
-        and all(plain(note, 300) for note in notes),
-        "the reviewer's remarks are not usable",
     )
     wanted, actual = table(job["spec"]), result.get("actual", [])
     require(
@@ -600,6 +808,82 @@ All checks were made on these exact files (candidate `{result["candidate"][:12]}
 </details>"""
 
 
+def describe_change(job, result):
+    """The same idea for a project: what was asked, what changed, what was checked."""
+    asked = re.sub(r"(?m)^May change:.*\n?", "", job["spec"]).strip()
+    quoted = "\n".join(f"> {line}".rstrip() for line in asked.split("\n"))
+    rows, touched = [], []
+    for path, source in sorted(result["changes"].items()):
+        known = path in job["files"]
+        what = "deleted" if source is None else "changed" if known else "new"
+        rows.append(f"| `{path}` | {what} |")
+        if known and TESTS.search(path):
+            old = base64.b64decode(job["files"][path][1]).decode(errors="replace")
+            new = difflib.unified_diff(
+                old.split("\n"), source.split("\n"), n=0, lineterm=""
+            )
+            lines = list(new)[2:]  # Without the two lines of the head.
+            gone, more = (sum(x.startswith(m) for x in lines) for m in "-+")
+            touched.append(f"- `{path}`: {gone} lines removed, {more} lines added")
+    files = "\n".join(rows)
+    warning = "No existing test was changed."
+    if touched:
+        warning = (
+            "**Existing tests were changed.** That is right only if your issue changes"
+            " what they check:\n" + "\n".join(touched)
+        )
+    doubts = "The AI reviewer had no remarks."
+    if result["notes"]:
+        doubts = "Remarks from the AI review, not proved by a test:\n" + "\n".join(
+            f"- `{note}`" for note in result["notes"]
+        )
+    counts = result["counts"]
+    if any(counts[kind] < counts[f"{kind}_before"] for kind in ("tests", "browser")):
+        warning += "\n\n**Fewer tests passed than before this change.**"
+    if counts["skipped"]:
+        warning += f"\n\n**Tests that were skipped: {counts['skipped']}.**"
+    return f"""Closes #{job["issue"]}.
+
+## What you asked for
+
+{quoted}
+
+## What changes
+
+| File | Change |
+|---|---|
+{files}
+
+{warning}
+
+## What was checked
+
+| Check | Result |
+|---|---|
+| The website builds as a Docker image | passed |
+| Tests of the project | {counts["tests"]} passed (before: {counts["tests_before"]}) |
+| Tests in a real browser, on the finished image | {counts["browser"]} passed (before: {counts["browser_before"]}) |
+| Extra tests by a second AI model | {counts["qa"]} passed |
+| Code review by a third AI model | no reason to stop |
+
+## Still uncertain
+
+{doubts}
+
+Tests and an AI review can both miss a mistake. Nobody has looked at the page yet.
+
+## Your decision
+
+1. Wait for GitHub's green tick. It builds and tests everything again.
+2. If the result is what you asked for, merge. If not, close this pull request and make the issue clearer.
+
+<details><summary>Technical details</summary>
+
+Written and reviewed by AI. Corrections used: {result["corrections"]} of 2. Estimated model cost: US${result["spent"] / 1_000_000:.4f}. All checks were made on exactly these files (tree `{result["candidate"][:12]}`). The tests ran without internet access. Their numbers come from the output of the test programs.
+
+</details>"""
+
+
 def explain(job, result):
     """Tell the owner on the issue that a job stopped. Return the comment's address."""
     same_job(job, result)
@@ -620,8 +904,8 @@ def explain(job, result):
 
 def comment(github, job, result):
     body, number = explain(job, result), job["issue"]
-    now = task(approved(github, number))
-    require(now["spec"] == job["spec"], "the issue changed after the work started")
+    now = wording(approved(github, number))
+    require(now == job["spec"], "the issue changed after the work started")
     mark = body.rpartition("\n")[2]
     for old in pages(github, f"issues/{number}/comments?"):
         app = (old.get("performed_via_github_app") or {}).get("id")
@@ -644,19 +928,36 @@ def store(github, job, files):
     return tree["sha"]
 
 
+def store_change(github, job, result):
+    """GitHub must arrive at the same tree that the worker built and tested."""
+    base = github.get(f"git/commits/{job['base']}")["tree"]["sha"]
+    require(base == job["tree"], "the base commit has another tree")
+    entries = []
+    for path, source in sorted(result["changes"].items()):
+        mode = job["files"].get(path, ["100644"])[0]
+        entry = {"path": path, "mode": mode, "type": "blob"}
+        body = {"sha": None} if source is None else {"content": source}
+        entries.append(entry | body)
+    tree = github.post("git/trees", base_tree=base, tree=entries)["sha"]
+    require(tree == result["candidate"], "the change does not match the tested files")
+    return tree
+
+
 def publish(github, job, result):
-    files = verify(job, result)
+    change = "paths" in job
+    files = (verify_change if change else verify)(job, result)
     number, base = job["issue"], job["base"]
-    now = task(approved(github, number))
-    require(now["spec"] == job["spec"], "the issue changed after the work started")
+    now = wording(approved(github, number))
+    require(now == job["spec"], "the issue changed after the work started")
     branch = f"ai/issue-{number}-{result['candidate'][:12]}"
-    mine = github.get(f"pulls?state=all&head={REPO.partition('/')[0]}:{branch}")
+    mine = github.get(f"pulls?state=all&head={LOGIN}:{branch}")
     if not mine:
         for pull in pages(github, "pulls?state=open"):
-            other = pull["head"]["ref"].startswith(f"ai/issue-{number}-")
-            require(not other, "this issue already has an open pull request")
-        unused(github, job["module"])
-    tree = store(github, job, files)
+            if pull["head"]["ref"].startswith(f"ai/issue-{number}-"):
+                raise Waiting("this issue already has an open pull request")
+        if not change:
+            unused(github, job["module"])
+    tree = store_change(github, job, result) if change else store(github, job, files)
 
     def check(sha):
         """After a crash, continue only from exactly the commit made here."""
@@ -665,6 +966,9 @@ def publish(github, job, result):
         parents = [parent["sha"] for parent in commit["parents"]]
         require(same and parents == [base], f"{branch} holds something else")
 
+    title = f"feat: add {job.get('module')}"
+    if change:
+        title = " ".join(job["spec"].partition("\n")[0].split())[:100]
     if mine:
         rejected = mine[0]["state"] == "closed" and not mine[0]["merged_at"]
         require(not rejected, "the owner closed the pull request with these files")
@@ -674,17 +978,41 @@ def publish(github, job, result):
     if found:
         check(found["object"]["sha"])
     else:
-        message = f"feat: add {job['module']} (#{number})"
+        message = f"{title} (#{number})"
         commit = github.post("git/commits", message=message, tree=tree, parents=[base])
         github.post("git/refs", ref=f"refs/heads/{branch}", sha=commit["sha"])
     pull = github.post(
         "pulls",
-        title=f"AI: add {job['module']} (#{number})",
+        title=f"AI: {title.removeprefix('feat: ')} (#{number})",
         head=branch,
         base="main",
-        body=describe(job, result),
+        body=(describe_change if change else describe)(job, result),
     )
     return pull["html_url"]
+
+
+def refusal(github, job, reason):
+    """Tell the owner why a project's result is not published.
+
+    Without this, the project would wait for the job forever and nobody would know.
+    """
+    note = re.sub(f"[^{PLAIN[1:]}", "?", str(reason))[:300]
+    stopped = {"issue": job["issue"], "base": job["base"], "spec": sha256(job["spec"])}
+    return comment(github, job, stopped | {"why": "refused", "note": note})
+
+
+def settle(github, job, found):
+    """Publish one result, or explain on the issue why there is none."""
+    try:
+        result = read(found)
+        ended = isinstance(result, dict) and result.get("stage") == "blocked"
+        return (comment if ended else publish)(github, job, result)
+    except Waiting:
+        raise
+    except Refused as reason:
+        if "paths" not in job:
+            raise
+        return refusal(github, job, reason)
 
 
 def deliver(github, inbox, outbox, receipts, say=print):
@@ -697,9 +1025,7 @@ def deliver(github, inbox, outbox, receipts, say=print):
         number = source.name.partition("-")[0]
         try:
             job = json.loads(source.read_text(encoding="utf-8"))
-            result = read(found)
-            ended = isinstance(result, dict) and result.get("stage") == "blocked"
-            url = (comment if ended else publish)(github, job, result)
+            url = settle(github, job, found)
             write(receipt, {"url": url})
             say(f"issue {number}: {url}")
         except Refused as reason:
@@ -717,18 +1043,33 @@ def hold(stopping):
         signal.pthread_sigmask(how, {signal.SIGTERM})
 
 
+def serve(key, project, exchange, receipts):
+    """Handle one repository with a token that is valid for nothing else."""
+    inbox, outbox = exchange / "inbox", exchange / "outbox"
+    receipts.mkdir(mode=0o700, exist_ok=True)
+    hold(True)
+    with GitHub(key, project) as github:
+        try:
+            hold(False)
+            own = receipts if project.change else None
+            problems = intake(github, inbox, receipts=own)
+            return problems + deliver(github, inbox, outbox, receipts)
+        finally:
+            hold(True)
+
+
 def main(key, exchange, receipts):
     # systemd stops a slow run with SIGTERM. Leave normally, so the token is revoked.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
-    inbox, outbox = Path(exchange) / "inbox", Path(exchange) / "outbox"
-    hold(True)
-    with GitHub(Path(key).read_bytes()) as github:
+    secret, problems = Path(key).read_bytes(), 0
+    for project in PROJECTS:
+        folders = Path(exchange) / project.folder, Path(receipts) / project.folder
         try:
-            hold(False)
-            problems = intake(github, inbox)
-            problems += deliver(github, inbox, outbox, Path(receipts))
-        finally:
-            hold(True)
+            problems += serve(secret, project, *folders)
+        except Exception as error:  # noqa: BLE001 - try the other repositories
+            problems += 1
+            print(f"{project.repo}: failed: {type(error).__name__}")
+        hold(False)
     return int(problems > 0)
 
 

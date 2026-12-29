@@ -11,12 +11,13 @@ LoadCredential=app.pem:/etc/pilot-publisher/app.pem
 StateDirectory=pilot-publisher
 StateDirectoryMode=0700
 ExecStart=/usr/bin/python3 -I -B /opt/pilot-publisher/publisher.py %d/app.pem /srv/pilot /var/lib/pilot-publisher
-TimeoutStartSec=300
+TimeoutStartSec=600
 UMask=0027
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 ProtectSystem=strict
-ReadWritePaths=/srv/pilot/inbox
+# A dash means that a missing project folder does not stop the pilot.
+ReadWritePaths=/srv/pilot/inbox -/srv/pilot/webapp/inbox
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

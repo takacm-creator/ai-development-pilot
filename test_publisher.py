@@ -457,7 +457,7 @@ class ExchangeTests(unittest.TestCase):
             ended = []
 
             class Session:
-                def __init__(self, key, moment=moment):
+                def __init__(self, key, project, moment=moment):
                     if moment == "sign in":
                         stop()
 
@@ -471,7 +471,7 @@ class ExchangeTests(unittest.TestCase):
             with (
                 self.subTest(moment),
                 patch.object(publisher, "GitHub", Session),
-                patch.object(publisher, "intake", work),
+                patch.object(publisher, "intake", lambda *_, **__: work()),
             ):
                 with self.assertRaises(SystemExit):
                     publisher.main(key, self.dirs["state"], self.dirs["receipts"])
@@ -629,9 +629,9 @@ class ExchangeTests(unittest.TestCase):
             "requests": SimpleNamespace(Session=lambda: session),
         }
         with patch.dict("sys.modules", modules):
-            publisher.GitHub(b"key")
+            publisher.GitHub(b"key", publisher.PROJECTS[1])
         rights = {"contents": "write", "issues": "write", "pull_requests": "write"}
-        wanted = {"repository_ids": [publisher.REPO_ID], "permissions": rights}
+        wanted = {"repository_ids": [publisher.PROJECTS[1].id], "permissions": rights}
         self.assertEqual(sent, [wanted])
 
     def give_table(self, rows=ROWS):
