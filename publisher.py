@@ -6,6 +6,7 @@ repository and has no merge action. It only ever adds two new files on a new bra
 one comment on an issue whose job stopped.
 """
 
+import ast
 import hashlib
 import json
 import keyword
@@ -41,6 +42,23 @@ STOPS = {
     "doubt": (
         "The AI code reviewer suspects a mistake but could not prove it with a test.",
         RETRY,
+    ),
+    "table": (
+        "The table of expected results cannot be used.",
+        (
+            "Correct the table in this issue. That starts a new paid job of at most"
+            " US$0.40. The table needs the heads Call and Expected, and 1 to 12 rows"
+            " with one plain call and its result, or ValueError if it must be refused."
+            " Leave an empty line before and after it."
+        ),
+    ),
+    "expected": (
+        "The last version of the code does not match your table of expected results.",
+        (
+            "Check this row first. If the table is wrong or contradicts a rule, correct"
+            " the table. If the table is right, make the rule more precise. Either"
+            " change starts a new paid job of at most US$0.40."
+        ),
     ),
     "corrections": (
         "The checks kept finding mistakes until no corrections were left.",
@@ -215,6 +233,92 @@ def task(issue):
     return {"module": module, "spec": spec}
 
 
+def literal(source):
+    """Read a literal value whose text reads back as the same value."""
+    try:
+        value = ast.literal_eval(source)
+        same = exact(ast.literal_eval(ascii(value))) == exact(value)
+    except (MemoryError, RecursionError, SyntaxError, TypeError, ValueError) as error:
+        raise Refused("this is not a plain value") from error
+    require(same, "this is not a plain value")
+    return value
+
+
+def call(source):
+    """Write one plain call with literal arguments out again, or refuse it."""
+    try:
+        node = ast.parse(source.strip(), mode="eval").body
+        name, keys = node.func.id, [k.arg for k in node.keywords]
+        given = [ascii(literal(value)) for value in node.args]
+        given += [f"{k.arg}={literal(k.value)!a}" for k in node.keywords]
+    except (
+        AttributeError,
+        MemoryError,
+        RecursionError,
+        SyntaxError,
+        ValueError,
+    ) as error:
+        raise Refused("this is not a plain call") from error
+    shown = f"{name}({', '.join(given)})"
+    usable = None not in keys and len(set(keys)) == len(keys) and name[0] != "_"
+    require(usable and plain(shown, 120), "this call cannot be used or is too long")
+    return shown
+
+
+def table(spec):
+    """Return the owner's expected results as [call, value, kind] rows.
+
+    Every table in an issue must be in this form. Otherwise a typing mistake could
+    switch the check off without anyone noticing.
+    """
+    html = "<table" in re.sub(r"`[^`\n]*`", "", spec).lower()
+    require(not html, "write the table with | and not as HTML")
+    lines = [line.strip(" \t") for line in re.split(r"\r\n?|\n", spec)]
+    marked = []
+    for number, line in enumerate(lines):
+        inner = line.lstrip("> \t")  # GitHub also shows tables inside a quote.
+        dashes = [cell.strip(" \t") for cell in inner.strip("|").split("|")]
+        divider = "|" in inner and all(re.fullmatch(":?-+:?", c) for c in dashes)
+        bullet = re.fullmatch(r"-[ \t]+\|", inner)  # A list item, for example in YAML.
+        if inner.startswith("|") or divider and not bullet:
+            require(inner == line, "the table must not be inside a quote")
+            marked.append(number)
+    if not marked:
+        return []
+    first, last = marked[0], marked[-1]
+    block = lines[first : last + 1]
+    require(len(block) == len(marked), "use only one table, without gaps")
+    # GitHub adds a line that touches the table as a row, even without a bar.
+    around = lines[max(first - 1, 0) : first] + lines[last + 1 : last + 2]
+    require(not any(around), "leave an empty line before and after the table")
+    cells = [
+        [cell.strip() for cell in line.removeprefix("|").removesuffix("|").split("|")]
+        for line in block
+    ]
+    for number, row in enumerate(cells, 1):
+        require(len(row) == 2, f"line {number} of the table needs exactly two cells")
+    heads = [head.lower() for head in cells[0]]
+    require(heads == ["call", "expected"], "the heads must be Call and Expected")
+    dashes = len(cells) > 1 and all(re.fullmatch(":?-+:?", c) for c in cells[1])
+    require(dashes, "the line below the heads must contain only dashes")
+    require(3 <= len(cells) <= 14, "the table needs 1 to 12 rows")
+    rows = []
+    for number, row in enumerate(cells[2:], 1):
+        source, wanted = (
+            c[1:-1].strip() if len(c) > 2 and c[0] == c[-1] == "`" else c for c in row
+        )
+        try:
+            kind, value = "refused", wanted
+            if wanted not in ("ValueError", "TypeError"):
+                kind, value = "result", ascii(literal(wanted))
+            require(plain(value, 120), "this value cannot be used or is too long")
+            rows.append([call(source), value, kind])
+        except Refused as error:
+            raise Refused(f"row {number}: {error}") from error
+    require(len({row[0] for row in rows}) == len(rows), "a call appears twice")
+    return rows
+
+
 def approved(github, number):
     """Return the issue only while all of its text and its label are the owner's."""
     issue = github.get(f"issues/{number}")
@@ -366,27 +470,86 @@ def verify(job, result):
         and all(plain(note, 300) for note in notes),
         "the reviewer's remarks are not usable",
     )
+    wanted, actual = table(job["spec"]), result.get("actual", [])
+    require(
+        isinstance(actual, list)
+        and len(actual) == len(wanted)
+        and all(
+            isinstance(found, list)
+            and len(found) == 2
+            and plain(found[0], 200)
+            and found[1] == kind
+            and (found[0] == value or kind == "result" and matches(found[0], value))
+            for found, (_, value, kind) in zip(actual, wanted, strict=True)
+        ),
+        "the code does not match the owner's table",
+    )
     return files
+
+
+def matches(found, value):
+    """Compare two written values. Sets and dictionaries can differ in order."""
+    try:
+        return exact(literal(found)) == exact(literal(value))
+    except Refused:
+        return False
+
+
+def exact(value):
+    """Write a value so that equal texts mean equal values of equal types.
+
+    live.compare copies this function into the container, so it stands alone.
+    """
+    kind = type(value)
+    if kind in (list, tuple):
+        inner = [exact(item) for item in value]
+    elif kind in (set, frozenset):
+        inner = sorted(exact(item) for item in value)
+    elif kind is dict:
+        inner = sorted(f"{exact(key)}: {exact(item)}" for key, item in value.items())
+    elif kind in (bool, bytes, complex, float, int, str, type(None), type(...)):
+        return f"{kind.__name__} {value!a}"
+    else:
+        return "not a plain value"
+    return f"{kind.__name__}({', '.join(inner)})"
 
 
 def describe(job, result):
     """Fixed wording, the owner's own text, and short plain values in code spans."""
-    asked = re.sub(r"(?m)^Module:.*\n?", "", job["spec"]).strip()
+    asked = re.sub(r"(?m)^(Module:|[ \t]*\|).*\n?", "", job["spec"]).strip()
     quoted = "\n".join(f"> {line}".rstrip() for line in asked.split("\n"))
     shown = (
         "**There are no examples for this code, so you cannot compare results.** Do not"
         " merge on the green tick alone."
     )
-    if result["examples"]:
+    wanted, title = table(job["spec"]), "What the code does"
+    checked = "This issue had no table of expected results."
+    if wanted:
         rows = (
-            f"| `{call}` | {KINDS[kind]}: `{value}` |"
-            for call, value, kind in result["examples"]
+            f"| `{source}` | {KINDS[kind]}: `{value}` | {KINDS[kind]}: `{found}` |"
+            for (source, value, kind), (found, _) in zip(
+                wanted, result["actual"], strict=True
+            )
+        )
+        checked = (
+            f"The code was run for all {len(wanted)} rows, and every row matches.\n\n"
+            "| Call | You expected | The code gives |\n|---|---|---|\n"
+            + "\n".join(rows)
+        )
+        title = "More examples"
+        shown = "There are no other examples."
+    known = {row[0] for row in wanted}
+    examples = [row for row in result["examples"] if row[0] not in known]
+    if examples:
+        rows = (
+            f"| `{source}` | {KINDS[kind]}: `{value}` |"
+            for source, value, kind in examples
         )
         shown = "| Example | What the code does |\n|---|---|\n" + "\n".join(rows)
     doubts = "The AI reviewer had no remarks."
     if result["notes"]:
         lines = (f"- `{note}`" for note in result["notes"])
-        doubts = "Remarks of the AI reviewer, not proved by a test:\n" + "\n".join(
+        doubts = "Remarks from the AI review, not proved by a test:\n" + "\n".join(
             lines
         )
     return f"""Closes #{job["issue"]}.
@@ -395,7 +558,11 @@ def describe(job, result):
 
 {quoted}
 
-## What the code does
+## Your table of expected results
+
+{checked}
+
+## {title}
 
 These results come from running the code, not from an AI's description.
 
@@ -409,7 +576,7 @@ Tests and an AI review can both miss a mistake.
 
 ## Your decision
 
-1. Compare the examples with what you asked for.
+1. Compare the results above with what you asked for.
 2. Wait for GitHub's green tick. It runs the project's tests again.
 3. If both are right, merge. If not, close this pull request and make the issue clearer.
 
@@ -421,6 +588,7 @@ Written and reviewed by AI. Adds `{job["module"]}.py` and its tests; no other fi
 |---|---|
 | Build, including the import check | passed |
 | Developer's own tests | passed |
+| Your table of expected results | {"all rows match" if wanted else "none given"} |
 | Independent QA tests | passed |
 | End-to-end tests, written without seeing the code | passed |
 | Code review by a third AI model | no mistake proved |
@@ -439,7 +607,8 @@ def explain(job, result):
     require(isinstance(why, str) and why in STOPS, "unknown reason")
     require(note == "" or plain(note, 300), "the remark is not usable")
     cause, advice = STOPS[why]
-    remark = f"\n\nIts remark: `{note}`" if note else ""
+    label = "Its remark" if why == "doubt" else "Detail"
+    remark = f"\n\n{label}: `{note}`" if note else ""
     return f"""**The AI team stopped working on this issue, so there is no pull request.**
 
 {cause}{remark}
