@@ -25,13 +25,19 @@ from publisher import PROJECTS, Refused, table
 from workflow import GATES, Blocked, failed
 
 
-def jobs(inbox, outbox, state):
+def finished(path, outbox):
+    return (outbox / path.name).exists()
+
+
+def jobs(inbox, outbox, state, finished=finished):
     """Yield jobs without a result, oldest issue first."""
     for path in sorted(
         inbox.glob("[0-9]*.json"), key=lambda p: int(p.name.split("-")[0])
     ):
-        done = (outbox / path.name).exists()
-        if not done and not (state / path.stem / "blocked.txt").exists():
+        if (
+            not finished(path, outbox)
+            and not (state / path.stem / "blocked.txt").exists()
+        ):
             yield path
 
 
@@ -192,9 +198,20 @@ def work(path, job, outbox, state, purse, runner, **options):
     return True
 
 
-def run_next(inbox, outbox, state, purse, runner, *, load=load, work=work, **options):
+def run_next(
+    inbox,
+    outbox,
+    state,
+    purse,
+    runner,
+    *,
+    load=load,
+    work=work,
+    finished=finished,
+    **options,
+):
     """Work on one job. Return None when nothing usable is waiting."""
-    for path in jobs(inbox, outbox, state):
+    for path in jobs(inbox, outbox, state, finished):
         job = load(path)
         if job:
             return work(path, job, outbox, state, purse, runner, **options)
@@ -213,14 +230,26 @@ def main(image, exchange, state, ledger):
         except BlockingIOError:
             return
         purse, runner = Purse(ledger, live.CAP), live.docker(image)
+        # First of all, also while the pilot has jobs waiting.
+        changing = [place.folder for place in PROJECTS if place.change]
+        for folder in changing:
+            project.attempt(lambda folder=folder: project.sweep(state / folder))
+        waiting = {
+            path.stem
+            for folder in changing
+            for path in (exchange / folder / "inbox").glob("[0-9]*.json")
+        }
+        project.attempt(lambda: project.expire(waiting))
         for place in PROJECTS:
             if place.change:
                 # systemd ends a slow job with SIGTERM. Leave normally, so that the
                 # containers are removed.
                 signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
-                project.sweep(state / place.folder)
             folder = exchange / place.folder
-            how = {"load": project.load, "work": project.work} if place.change else {}
+            how = {}
+            if place.change:
+                how = {"load": project.load, "work": project.work}
+                how["finished"] = project.finished
             done = run_next(
                 folder / "inbox",
                 folder / "outbox",

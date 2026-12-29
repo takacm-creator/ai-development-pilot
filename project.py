@@ -47,6 +47,8 @@ GENERATED = {".astro", ".git", "dist", "node_modules", "playwright-report"}
 GENERATED |= {"test-results"}
 LIMITS = ["--cap-drop=ALL", "--security-opt=no-new-privileges", "--pull=never"]
 LIMITS += ["--log-driver=none", "--cpus=2", "--pids-limit=512"]
+# A network that this server can reach, but that leads nowhere else.
+CLOSED = "com.docker.network.bridge.enable_ip_masquerade=false"
 # What Hermes gives its container. Anything beyond this is not accepted.
 RIGHTS = {"CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"}
 SKILLS = "/root/.hermes/skills"
@@ -110,6 +112,8 @@ The developer changed: {changed}
 Your two test files are {unit} and {browser}. Follow the style, imports and selectors of
 the existing tests in the same folders. Test only what the requirement or the existing
 behaviour clearly demands, never a guess about wording or layout. At most 6 tests per file.
+To check that something is not shown, use toBeHidden(). Never expect an empty text from an
+element that you find by its text: such a test cannot pass.
 {more}
 Reply with {{"verdict": "...", "unit": "complete file or empty",
 "browser": "complete file or empty"}}. {verdicts}
@@ -127,6 +131,8 @@ Decide who is right according to the requirement."""
 VERDICTS = """The verdict is "code" if the project is wrong; then
 repeat your files unchanged. It is "test" if your test is wrong; then correct only the
 wrong tests and keep all others."""
+EXTRA = "The extra tests of the second AI model fail."
+DISAGREE = "The developer kept the code although an extra test of the second AI fails."
 REVIEW = """You are the final reviewer of a web project. All tests passed. Look for mistakes
 in the change that the tests cannot show: a part of the requirement that is missing or
 wrong, broken existing behaviour, unsafe handling of input, tests that were made easier,
@@ -385,11 +391,45 @@ WORKDIR {WORK}
                 print(f"cleaning up failed: {error}")
         return complete
 
-    def close(self):
-        """Remove everything of this job, also what an interrupted run has left."""
+    def preview(self, port, job):
+        """Keep the finished website for the owner. Only this server can reach it."""
+        name = f"pilot-preview-{port}"
+        unshow(name)
+        start = ["run", "--detach", "--restart=unless-stopped", "--name", name]
+        start += [*LIMITS, "--memory=512m", "--label", f"pilot-preview={job}"]
+        # No name server either: asking for a name can carry data out.
+        start += ["--network", name, "--dns=127.0.0.1"]
+        start += ["--publish", f"127.0.0.1:{port}:8080", name]
+        for words in (
+            ["tag", f"{self.name}-web", name],
+            ["network", "create", "--opt", CLOSED, name],
+            start,
+        ):
+            code, log = self._run(words)
+            if code:
+                raise RunnerError(f"no preview: {log[-300:]}")
+        end = time.monotonic() + 30
+        while not answers(port):
+            if time.monotonic() >= end:
+                raise RunnerError("the preview does not answer")
+            time.sleep(1)
+
+    def stop(self):
+        """Remove every container of this job."""
         gone = [emptied(f"name={self.name}")]
         gone.append(emptied(f"ancestor={self.name}-workshop"))
-        tags = [f"{self.name}-{part}" for part in (*PARTS, "workshop")]
+        if not all(gone):
+            raise RunnerError(f"a container of {self.name} is left")
+
+    def close(self, keep=False):
+        """Remove everything of this job, also what an interrupted run has left.
+
+        `keep` spares the image that can still repair the rights of the copy.
+        """
+        gone = [emptied(f"name={self.name}")]
+        gone.append(emptied(f"ancestor={self.name}-workshop"))
+        parts = PARTS if keep else (*PARTS, "workshop")
+        tags = [f"{self.name}-{part}" for part in parts]
         complete = self._each(
             ["network", "rm", f"{self.name}-net"],
             ["rmi", "-f", *tags],
@@ -397,8 +437,50 @@ WORKDIR {WORK}
             ["builder", "prune", "-f", "--filter", "until=168h"],
             seconds=300,
         )
-        if not all(gone) or not complete:
+        # An error code of Docker is no exception, so look at what is really there.
+        images = quiet(["images", "-q", "--filter", f"reference={self.name}-*"])
+        nets = quiet(["network", "ls", "-q", "--filter", f"name={self.name}"])
+        clean = nets == "" and (keep or images == "")
+        if not all(gone) or not complete or not clean:
             raise RunnerError(f"something of {self.name} may be left")
+
+
+def answers(port):
+    """Ask the preview the way the owner's browser does, through the server's port."""
+    # curl limits the whole answer to 5 seconds, however slowly the bytes arrive.
+    command = ["curl", "-s", "--noproxy", "*", "-m", "5", "-o", os.devnull]
+    command += ["-w", "%{http_code}", f"http://127.0.0.1:{port}/"]
+    try:
+        done = subprocess.run(command, capture_output=True, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    # A redirect counts, for example to a login page.
+    return not done.returncode and done.stdout[:1] in (b"2", b"3")
+
+
+def unshow(name):
+    """Remove a preview: its container, its network and its image."""
+    for words in (["rm", "-f"], ["network", "rm"], ["rmi", "-f"]):
+        quiet([*words, name])
+
+
+def expire(jobs):
+    """Remove previews whose issue is closed, merged or changed.
+
+    When the disk is nearly full, remove all: a website could have filled it.
+    """
+    full = shutil.disk_usage(Path.home()).free < FREE
+    form = '{{.Names}} {{.Label "pilot-preview"}}'
+    found = quiet(["ps", "-a", "--filter", "label=pilot-preview", "--format", form])
+    if found is None:
+        return
+    shown = dict(line.split(" ", 1) for line in found.splitlines() if " " in line)
+    # A run that was killed early leaves a network without a container.
+    form = ["--filter", "name=pilot-preview-", "--format", "{{.Name}}"]
+    nets = (quiet(["network", "ls", *form]) or "").split()
+    for name in sorted({*shown, *nets}):
+        if full or shown.get(name) not in jobs:
+            unshow(name)
 
 
 def quiet(words):
@@ -657,7 +739,7 @@ class Job:
         prompt = DEVELOPER.format(
             folder=WORK, spec=self.job["spec"], paths=", ".join(self.job["paths"])
         )
-        report, why, note, failed = "", "", "", set()
+        report, why, note, failed = "", "", "", {}
         while True:
             more = AGAIN.format(report=report) if report else ""
 
@@ -671,17 +753,19 @@ class Job:
                 changes = self.changes(copy)
                 files = merged(self.files, changes)
                 tree = tree_hash(files)
-                if tree in failed and why == "doubt":
-                    raise Stop(why, clean(note))  # The developer sees no mistake.
                 if tree in failed:
-                    raise Stop("unusable", log="the same files failed before")
+                    why, note = failed[tree]  # Of this version, not of the last one.
+                    if why == "doubt":
+                        raise Stop(why, clean(note))  # The developer sees no mistake.
+                    unsure = DISAGREE if note == EXTRA else ""
+                    raise Stop("unusable", unsure, "the same files failed before")
                 why, note, report = self.judge(files, changes)
             except Refused as error:
                 why, note, report = "corrections", str(error), str(error)
             if not report:
                 return self.result(tree, changes)
             self.say(f"round {self.corrections}: {note}\n{report}")
-            failed.add(tree or uuid.uuid4().hex)
+            failed[tree or uuid.uuid4().hex] = why, note
             if self.corrections == 2:
                 raise Stop(why, clean(note))
             self.corrections += 1
@@ -725,7 +809,7 @@ class Job:
         }
         report = self.qa(files, changes)
         if report:
-            return "corrections", "The extra tests of the second AI model fail.", report
+            return "corrections", EXTRA, report
         return self.review(files, changes)
 
     def build(self, files, parts=PARTS):
@@ -737,22 +821,26 @@ class Job:
         return "\n".join(f"=== {self.names[k]}\n{v}" for k, v in self.extra.items())
 
     def qa(self, files, changes):
-        """Run tests by another model. It may correct its own tests once per round."""
+        """Run tests by another model. It may correct its own tests twice per round."""
         text = {"spec": self.job["spec"], "changed": ", ".join(changes), **self.names}
         if not self.extra:
             text |= {"more": "", "verdicts": FIRST}
             reply = self.question("qa", fill(QA, files, changes, **text))
             self.extra = self.written(reply)
         code, log = self.extras(files)
-        if not code:
-            return ""
-        more = JUDGE.format(earlier=self.shown(), report=tail(log))
-        text |= {"more": more, "verdicts": VERDICTS}
-        reply = self.question("qa", fill(QA, files, changes, **text))
-        if reply.get("verdict") == "test":
+        # A corrected test can be wrong again. Without a second look, the developer
+        # would get the blame for it.
+        for _ in range(2):
+            if not code:
+                break
+            more = JUDGE.format(earlier=self.shown(), report=tail(log))
+            text |= {"more": more, "verdicts": VERDICTS}
+            reply = self.question("qa", fill(QA, files, changes, **text))
+            self.say(f"tester: {reply.get('verdict')}\n{tail(log)}")
+            if reply.get("verdict") != "test":
+                break
             self.extra = self.written(reply)
             code, log = self.extras(files)
-        self.say(f"tester: {reply.get('verdict')}")
         report = f"{tail(log)}\n\nThe failing test files:\n{self.shown()}"
         return report if code else ""
 
@@ -811,6 +899,7 @@ class Job:
             "spent": self.spent,
             "counts": self.counts,
             "notes": self.notes,
+            "preview": False,
         }
 
 
@@ -847,17 +936,25 @@ def tidy(directory):
     return not any(folder.exists() for folder in copies)
 
 
+def attempt(step):
+    try:
+        step()
+    except Exception as error:  # noqa: BLE001 - the next step must still run
+        print(f"cleaning up failed: {error}")
+        return False
+    return True
+
+
 def close(tool, directory):
     """Leave nothing behind, whatever happened before. Note it when that is done."""
-    copy, good = directory / "copy", True
-    for step in (lambda: copy.exists() and tool.hand_over(copy), tool.close):
-        try:
-            step()
-        except Exception as error:  # noqa: BLE001 - the next step must still run
-            good = step != tool.close
-            print(f"cleaning up failed: {error}")
-        tidied = tidy(directory)
-    if good and tidied:
+    copy = directory / "copy"
+    # Containers first: a killed run has left one with the name that hand_over() needs.
+    stopped = attempt(tool.stop)
+    if copy.exists():
+        attempt(lambda: tool.hand_over(copy))
+    tidied = tidy(directory)
+    closed = attempt(lambda: tool.close(keep=not tidied))
+    if stopped and closed and tidied:
         (directory / "closed").write_text("", encoding="utf-8")
 
 
@@ -872,9 +969,34 @@ def sweep(state, docker=Docker):
                 print(f"cleaning up failed: {error}")
 
 
+def finished(path, outbox):
+    """Tell whether the outbox holds the result of exactly this job.
+
+    An issue that is approved again after other merges has the same file name, but
+    another base. Its earlier result does not count.
+    """
+    found = outbox / path.name
+    try:
+        job, done = (json.loads(p.read_text(encoding="utf-8")) for p in (path, found))
+        return done["base"] == job["base"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return found.exists()
+
+
+def show(tool, job, path):
+    """Start the preview. A finished change is worth having without it, too."""
+    port = job.get("preview")
+    if type(port) is not int or not port:
+        return False
+    if attempt(lambda: tool.preview(port, path.stem)):
+        return True
+    unshow(f"pilot-preview-{port}")
+    return False
+
+
 def work(path, job, outbox, state, purse, runner=None, *, docker=Docker, **options):
     """Do one job and report it. Never leave the queue waiting."""
-    directory = state / path.stem
+    directory = state / f"{path.stem}-{job['base'][:12]}"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     started, saved = directory / "started", directory / "result.json"
     task = tool = done = None
@@ -893,6 +1015,8 @@ def work(path, job, outbox, state, purse, runner=None, *, docker=Docker, **optio
                 raise Stop("unusable", log="the change is too large to hand over")
             tidy(directory)  # Make room first: this result was paid for.
             publisher.write(saved, done)
+            done["preview"] = show(tool, job, path)
+            attempt(lambda: publisher.write(saved, done))  # It is saved already.
         summary = "awaiting_human"
     except Stop as stop:
         done = None
