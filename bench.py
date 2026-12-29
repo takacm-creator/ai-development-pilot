@@ -7,24 +7,31 @@ e2e:       writes blind tests once, which then run against every variant.
 """
 
 import json
-import random
+import sqlite3
 import sys
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
-from threading import Event, Lock
+from threading import Condition, Lock
 
+import bench_hard
 import live
-from bench_cases import CRITERIA, HIDDEN, REFERENCE, variants
+from bench_cases import CRITERIA, HIDDEN, REFERENCE, SPECS, variants
 from models import RESERVE, ModelError, NotStarted, Purse, ask
 from sandbox import RunnerError
-from tasks import TASKS
 from workflow import route
 
-CANDIDATES = ("deepseek/deepseek-v4.1-flash", "z-ai/glm-5.3-flash")
-BUILDER = "deepseek/deepseek-v4.1-flash"
-REPEATS = {"architect": 1, "developer": 2, "qa": 1, "e2e": 2}
-SOUND = 3  # Reviews of correct code per task. A false alarm wastes a correction.
+MODELS = (
+    "deepseek/deepseek-v4.1-flash-1214",
+    "mistralai/mistral-5-flash",
+    "z-ai/glm-5.3-flash",
+    "moonshotai/kimi-k3.2-flash",  # The most expensive one, so it comes last.
+)
+BUILDER = "z-ai/glm-5.3-flash"
+LABEL = "hard"  # Marks the calls of this comparison in the shared ledger.
+LIMIT = 290_000  # Micro-USD for this comparison, inside the shared ceiling.
+SOUND = 2  # Reviews of correct code per task. A false alarm wastes a correction.
 WORKERS = 2  # Each call in flight holds a full reservation of the shared ceiling.
 
 
@@ -33,16 +40,58 @@ def job_for(issue, criteria=None):
 
 
 def plan():
-    for issue in TASKS:
-        for model in CANDIDATES:
-            for role, repeats in REPEATS.items():
-                if role != "qa":
-                    for repeat in range(repeats):
-                        yield role, model, issue, "all", repeat
-                    continue
+    """Order the trials so that an early stop still leaves a fair comparison."""
+    for repeat in range(2):
+        for role in ("developer", "e2e"):
+            for issue in (102, 103, 101):
+                for model in MODELS:
+                    yield role, model, issue, "all", repeat
+    for model in MODELS:
+        for repeat in range(SOUND):
+            for issue in bench_hard.SPECS:
                 for name, _, bad in variants(issue):
-                    for repeat in range(repeats if bad else SOUND):
-                        yield role, model, issue, name, repeat
+                    if repeat == 0 or not bad:
+                        yield "qa", model, issue, name, repeat
+
+
+def used(ledger):
+    query = (
+        "SELECT COALESCE(SUM(COALESCE(cost, reserve)), 0) FROM calls WHERE label LIKE ?"
+    )
+    with closing(sqlite3.connect(ledger)) as db:
+        return db.execute(query, (f"{LABEL}:%",)).fetchone()[0]
+
+
+class Gate:
+    """Let a trial start only if the reservation of one call still fits the limit.
+
+    A trial that needs a second call can pass the limit by the cost of its first
+    one. The shared ceiling in Purse holds for every call.
+    """
+
+    def __init__(self, spent):
+        self.spent, self.active, self.closed = spent, 0, False
+        self.turn = Condition()
+
+    def enter(self):
+        with self.turn:
+            while not self.closed:
+                if self.spent + (self.active + 1) * RESERVE <= LIMIT:
+                    self.active += 1
+                    return True
+                if not self.active:
+                    self.closed = True
+                else:
+                    self.turn.wait()
+            self.turn.notify_all()
+            return False
+
+    def leave(self, cost, stop=False):
+        with self.turn:
+            self.spent += cost
+            self.active -= 1
+            self.closed = self.closed or stop
+            self.turn.notify_all()
 
 
 class Trial:
@@ -50,7 +99,7 @@ class Trial:
         self.purse, self.runner, self.ask = purse, runner, ask
 
     def call(self, role, model, issue, job, files, label):
-        question = live.prompt(role, TASKS[issue], job, files)
+        question = live.prompt(role, SPECS[issue], job, files)
         reply = self.ask(model, question, self.purse, label)
         self.cost += reply.cost
         self.seconds += reply.seconds
@@ -59,13 +108,13 @@ class Trial:
 
     def hidden(self, issue, reply):
         """Accept only when the developer contract and the hidden tests both pass."""
-        data, files = live.developer(TASKS[issue], reply, self.runner)
+        data, files = live.developer(SPECS[issue], reply, self.runner)
         if not files:
             return {"unusable": 1, "note": data["error"]}
         code, log = self.runner("build", files)
         if code:
             return {"right": 0, "note": f"build fails: {log[-600:]}"}
-        module = f"{TASKS[issue]['module']}.py"
+        module = f"{SPECS[issue]['module']}.py"
         checks = {module: files[module], "test_hidden.py": HIDDEN[issue]}
         code, log = self.runner("tests", files)
         hidden_code, hidden_log = self.runner("tests", checks)
@@ -96,9 +145,9 @@ class Trial:
         return self.hidden(issue, reply)
 
     def verdict(self, role, issue, reply, source):
-        module = f"{TASKS[issue]['module']}.py"
+        module = f"{SPECS[issue]['module']}.py"
         job = job_for(issue)
-        data = live.judge(role, TASKS[issue], job, reply, {module: source}, self.runner)
+        data = live.judge(role, SPECS[issue], job, reply, {module: source}, self.runner)
         blocked = route({"stage": role, **job}, data) == "blocked"
         return data, blocked
 
@@ -120,7 +169,7 @@ class Trial:
 
     def qa(self, model, issue, name, label):
         source, bad = next((s, b) for n, s, b in variants(issue) if n == name)
-        module = TASKS[issue]["module"]
+        module = SPECS[issue]["module"]
         # The reviewer sees the module and a thin developer test, as in a real run.
         files = {
             f"{module}.py": source,
@@ -148,7 +197,7 @@ class Trial:
     def run(self, key):
         role, model, issue, name, repeat = key
         self.cost, self.seconds, self.replies = 0, 0.0, []
-        label = f"bench:{role}:{issue}:{repeat}"
+        label = f"{LABEL}:{role}:{issue}:{repeat}"
         judged = [b for n, _, b in variants(issue) if role == "e2e" or n == name]
         size = {"of": len(judged) or 1, "defects": sum(judged)}
         try:
@@ -180,11 +229,12 @@ def report(rows):
         total["calls"] += 1
         total["cost"] += row["cost"]
         total["seconds"] += row["seconds"]
+        total["slowest"] = max(total["slowest"], row["seconds"])
         for name in ("right", "missed", "false alarm", "unusable", "of", "defects"):
             total[name] += row.get(name, 0)
         total["void"] += "void" in row
     head = "role       model                         trials right/judged missed"
-    lines = [head + "  false  unusable void  u$/trial  s/trial"]
+    lines = [head + "  false  unusable void  u$/trial  s/trial slowest"]
     for (role, model), t in sorted(groups.items()):
         good = t["of"] - t["defects"]
         judged = f"{t['right']:.0f}/{t['of']:.0f}"
@@ -193,7 +243,7 @@ def report(rows):
         lines.append(
             f"{role:<11}{model:<30}{t['calls']:>6.0f}{judged:>13}{missed:>7}{false:>7}"
             f"{t['unusable']:>10.0f}{t['void']:>5.0f}{t['cost'] / t['calls']:>10.0f}"
-            f"{t['seconds'] / t['calls']:>9.1f}"
+            f"{t['seconds'] / t['calls']:>9.1f}{t['slowest']:>8.0f}"
         )
     return "\n".join(lines)
 
@@ -217,30 +267,33 @@ def append(path, row):
         out.write("\n" * torn + json.dumps(row) + "\n")
 
 
-def main(image, results, ledger, roles=""):
+def main(image, results, ledger, count="999"):
     path, purse, lock = Path(results), Purse(ledger, live.CAP), Lock()
     done = {tuple(row["key"]) for row in load(path) if "void" not in row}
-    chosen = roles.split(",") if roles else list(REPEATS)
-    todo = [key for key in plan() if key not in done and key[0] in chosen]
-    random.Random(10).shuffle(todo)
-    stop = Event()
+    todo = [key for key in list(plan())[: int(count)] if key not in done]
+    gate = Gate(used(ledger))
 
     def work(key):
-        if stop.is_set():
+        if not gate.enter():
             return
-        row = Trial(purse, live.docker(image)).run(key)
-        if row.get("stop"):
-            stop.set()
-        with lock:
-            append(path, row)
+        cost, stop = RESERVE, True  # What counts if this program itself fails.
+        try:
+            row = Trial(purse, live.docker(image)).run(key)
+            cost, stop = row["cost"], bool(row.get("stop"))
+            with lock:
+                append(path, row)
+        finally:
+            gate.leave(cost, stop)
+        found = {k: v for k, v in row.items() if k not in ("key", "note", "replies")}
+        print(*key, found, flush=True)
 
     with ThreadPoolExecutor(WORKERS) as pool:
         list(pool.map(work, todo))
     latest = {tuple(row["key"]): row for row in load(path)}
     print(report(latest.values()))
-    if stop.is_set():
-        print("stopped early: calls could not start; run again to resume")
-    print(f"shared ledger: {purse.spent()} of {live.CAP}u$")
+    if gate.closed:
+        print("stopped early: a limit was reached or calls could not start")
+    print(f"this comparison {used(ledger)}u$, ledger {purse.spent()} of {live.CAP}u$")
 
 
 if __name__ == "__main__":

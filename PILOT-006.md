@@ -44,7 +44,7 @@ Two programs exchange files in `/srv/pilot` and run under separate accounts:
 
 1. The owner writes an issue with exactly one line `Module: name` and adds the label `ai-ready`. The issue, every edit of its text or title, and the label must all come from the owner's account.
 2. The publisher saves the requirement and the current `main` commit to the inbox.
-3. The worker runs one job at a time through the five roles. A blocked job is not repeated. Its full reason stays in `~/pilot-state/jobs/<job>/blocked.txt`, and the outbox gets a fixed reason code. The publisher turns that code into one comment on the issue. To allow another attempt, change the issue text, for example by adding a sentence. That starts a new job with its own limit of US$0.40, still within the total.
+3. The worker runs one job at a time through the five roles. A blocked job is not repeated. Its full reason stays in `~/pilot-state/jobs/<job>/blocked.txt`, and the outbox gets a fixed reason code. The publisher turns that code into one comment on the issue. If the build check refused every version for what it uses, the comment lists what is not allowed and says when a new attempt would probably stop as well. To allow another attempt, change the issue text, for example by adding a sentence. That starts a new job with its own limit of US$0.40, still within the total.
 4. The publisher checks the result against its own copy of the job, checks the issue again on GitHub and opens a pull request that adds exactly two new files. It never changes an existing file and has no merge action. The ruleset on `main` enforces that separately.
 5. GitHub runs all tests again on its own machines (`.github/workflows/tests.yml`), and the import check again for AI pull requests. This does not depend on what the `hermes` account reported. The publisher's token has no permission for workflow files, so an AI pull request cannot weaken this check.
 6. The pull request shows the owner's request, the example calls with their real results, and remarks that the reviewer could not prove. The owner compares the examples with the request, waits for the green tick, approves and merges, which closes the issue. Text from a model appears only as short plain ASCII inside code spans.
@@ -92,7 +92,25 @@ Results on 23 December 2026, with costs in US cents per trial:
 
 E2E tests are written once per trial and then run against four variants, so those verdicts are not independent. "Missed" counts only wrong passes; an unusable review of a defect did not catch it either. The table merges two runs: it keeps twenty trials from an earlier version of `bench.py` with more repeats, so some totals are higher than the current plan produces. Some GLM reviews marked unusable may have been valid, because the scoring at that time rejected evidence from tests that print. The architect comparison stopped at the spending ceiling with one judged plan per model and shows nothing.
 
-DeepSeek therefore reviews. GLM writes, so that author and reviewer come from different families. Both GLM developer failures failed their own tests; the hidden tests were not run on them, so the code itself may have been right. DeepSeek at low reasoning effort was no cheaper and slightly less accurate, so the default effort stays.
+This version of DeepSeek is the one of 10 September 2026. It reviewed and GLM wrote until 29 December. Both GLM developer failures failed their own tests; the hidden tests were not run on them, so the code itself may have been right. DeepSeek at low reasoning effort was no cheaper and slightly less accurate, so the default effort stays.
+
+Comparison on 29 December 2026 with the three harder tasks in `bench_hard.py`. For the developer, "Right" means that the code and the model's own tests were right at the first attempt. "Code right" also counts correct code with a wrong own test, which costs a correction in a real job. It can be too low, because unusable replies and build refusals never reach the hidden tests. For QA and E2E, "Right" means a correct verdict on one version of the code. Costs are in US cents per trial:
+
+| Role | Model | Right | Code right | Missed defects | False alarms | Unusable | Cost |
+|---|---|---|---|---|---|---|---|
+| Developer | DeepSeek V4.1 Flash 1214 | 6/6 | 6/6 | - | - | 0 | 0.11 |
+| Developer | Mistral 5 Flash | 3/6 | 4/6 | - | - | 2 | 0.27 |
+| Developer | Kimi K3.2 Flash | 3/6 | 5/6 | - | - | 0 | 0.38 |
+| Developer | GLM 5.3 Flash | 1/6 | 3/6 | - | - | 0 | 0.19 |
+| QA | DeepSeek V4.1 Flash 1214 | 17/18 | - | 0/12 | 0/6 | 1 | 0.08 |
+| QA | Mistral 5 Flash | 16/18 | - | 1/12 | 1/6 | 0 | 0.17 |
+| QA | GLM 5.3 Flash | 9/17 | - | 1/12 | 0/5 | 7 | 0.35 |
+| E2E | DeepSeek V4.1 Flash 1214 | 24/30 | - | 6/24 | 0/6 | 0 | 0.05 |
+| E2E | Mistral 5 Flash | 24/30 | - | 6/24 | 0/6 | 0 | 0.14 |
+| E2E | GLM 5.3 Flash | 21/30 | - | 4/24 | 1/6 | 4 | 0.10 |
+| E2E | Kimi K3.2 Flash | 20/30 | - | 5/24 | 1/6 | 4 | 0.21 |
+
+DeepSeek 1214 had the most right results in writing and QA, and shared first place with Mistral in E2E. In E2E, GLM and Kimi missed fewer defects than either (4 and 5 of 24, against 6), but each also raised a false alarm, and four of their verdicts were unusable. Each E2E test file runs against five versions of the code, so one bad file accounts for all five of those verdicts, and the E2E numbers rest on only six files per model. Writer and tester must come from different companies, and DeepSeek's lead is largest in writing, so it writes and Mistral tests. DeepSeek also plans; that role has not been measured. The comparison stopped at its limit during QA with GLM, so Kimi has no QA result. The tasks and mistakes were written by the author of this code, and the sample is small. The names in `live.py` are fixed versions, but OpenRouter chooses the host for each call, and hosts can run a model with different precision.
 
 Reviewer comparison on 28 December 2026 with `bench_review.py`: twelve planted mistakes and correct code, in five small modules. "Proved" means that the reviewer's own test fails on the mistake and passes on the correct code.
 

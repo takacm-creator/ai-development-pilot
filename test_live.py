@@ -120,6 +120,12 @@ class DeliveryTests(unittest.TestCase):
         )
         self.assertEqual(sorted(final), ["cidr_validator.py", "test_cidr_validator.py"])
 
+    def test_writer_testers_and_reviewer_come_from_different_companies(self):
+        company = {role: name.split("/")[0] for role, name in live.MODELS.items()}
+        self.assertNotEqual(company["developer"], company["e2e"])
+        chosen = {company[role] for role in ("developer", "qa", "review")}
+        self.assertEqual(len(chosen), 3)
+
     def test_review_shows_real_results(self):
         job = self.deliver(PLAN, code(GOOD), QA, E2E, REVIEW)
         self.assertEqual(self.outcome(job), ("awaiting_human", 0, 500))

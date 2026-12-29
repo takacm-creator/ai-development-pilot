@@ -13,7 +13,7 @@ import publisher
 import worker
 from models import ModelError, Reply
 from publisher import OWNER, Refused
-from test_live import BAD, E2E, FOUND, GOOD, PLAN, QA, REVIEW, code, local
+from test_live import BAD, E2E, FOUND, GOOD, PLAN, QA, REVIEW, code, local, suite
 
 BASE = "b" * 40
 OPEN = {"state": "open", "merged_at": None}
@@ -31,6 +31,11 @@ def make(number, module="cidr_validator"):
         "user": {"id": OWNER},
         "labels": [{"name": "ai-ready"}],
     }
+
+
+OPENS = "def is_valid_prefix_length(value):\n    return open(value)\n"
+FAILS = suite("test_fails", "self.fail()")
+IMPORTS = ("random", "time", "os")
 
 
 class FakeGitHub:
@@ -482,6 +487,22 @@ class ExchangeTests(unittest.TestCase):
             (
                 ("unusable", [PLAN, {"files": {}}]),
                 ("fault", [PLAN, ModelError("timeout", None)]),
+                (
+                    "forbidden",
+                    [PLAN, code(OPENS), code(OPENS + "#"), code(OPENS + "##")],
+                ),
+                ("forbidden", [PLAN, code(OPENS), code(OPENS)]),
+                (
+                    "forbidden",
+                    [PLAN, *(code(f"import {m}\n{GOOD}") for m in IMPORTS)],
+                ),
+                ("corrections", [PLAN, code("1 +"), code("2 +"), code(OPENS)]),
+                ("corrections", [PLAN, code(OPENS), code("1 +"), code(OPENS + "#")]),
+                (
+                    "corrections",
+                    [PLAN, code(OPENS), code(GOOD, FAILS), code(OPENS + "#")],
+                ),
+                ("unusable", [PLAN, code("1 +"), code("1 +")]),
                 ("fault", [RuntimeError("unexpected")]),
             )
         ):
