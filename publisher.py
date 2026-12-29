@@ -46,6 +46,18 @@ STOPS = {
         "The checks kept finding mistakes until no corrections were left.",
         RETRY,
     ),
+    "forbidden": (
+        "The safety check refused every version of the code.",
+        (
+            "The AI team may only write code that calculates with its input. Not"
+            " allowed are, for example, files, network access, other programs, extra"
+            " packages, random numbers, the current time and printing to the screen."
+            " If this issue needs one of these or something similar, a new attempt"
+            " will probably stop as well. Otherwise the AI chose an unsuitable method,"
+            " and a new attempt may work: change the text of this issue, which starts"
+            " a new paid job of at most US$0.40."
+        ),
+    ),
     "unusable": ("One of the AI roles gave an answer that could not be used.", RETRY),
     "time": ("The job took longer than its time limit.", RETRY),
     "limit": (

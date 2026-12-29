@@ -3,13 +3,16 @@
 import json
 import re
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Thread
+from unittest.mock import patch
 
 import bench
-from bench_cases import CRITERIA, HIDDEN, REFERENCE, variants
+from bench_cases import CRITERIA, HIDDEN, REFERENCE, SPECS, variants
 from models import ModelError, OverBudget, Reply
-from tasks import TASKS
 from test_live import local
 
 NOTHING = "import unittest\n\nclass T(unittest.TestCase):\n    def test_a(self):\n"
@@ -40,14 +43,14 @@ class BenchTests(unittest.TestCase):
         return row
 
     def code(self, source, issue=3):
-        module = TASKS[issue]["module"]
+        module = SPECS[issue]["module"]
         tests = HIDDEN[issue].replace("Hidden", "Own")
         files = {f"{module}.py": source, f"test_{module}.py": tests}
         return {"files": files, "self_review": "checked"}
 
     def test_hidden_tests_separate_reference_from_every_defect(self):
         for issue, reference in REFERENCE.items():
-            module = f"{TASKS[issue]['module']}.py"
+            module = f"{SPECS[issue]['module']}.py"
             for name, source, bad in variants(issue):
                 with self.subTest(issue=issue, name=name):
                     self.assertEqual(source == reference, not bad)
@@ -166,7 +169,67 @@ class BenchTests(unittest.TestCase):
         self.assertTrue(row["stop"])
         self.assertNotIn("unusable", row)
 
-    def test_plan_covers_every_role_model_and_task(self):
+    def test_plan_is_fair_to_every_model(self):
         keys = list(bench.plan())
         self.assertEqual(len(keys), len(set(keys)))
-        self.assertEqual(len(keys), 2 * 3 * (1 + 2 + (3 + 3) + 2))
+        self.assertEqual(len(keys), 4 * 3 * (2 + 2 + 4 + 2))
+        first = [{model for _, model, *_ in keys[n : n + 4]} for n in range(0, 48, 4)]
+        self.assertEqual(first, [set(bench.MODELS)] * 12)
+
+    def test_gate_never_lets_reservations_pass_the_limit(self):
+        gate = bench.Gate(bench.LIMIT - 2 * bench.RESERVE)
+        self.assertTrue(gate.enter())
+        self.assertTrue(gate.enter())
+        waiting = []
+        thread = Thread(target=lambda: waiting.append(gate.enter()))
+        thread.start()
+        thread.join(0.2)
+        self.assertEqual(waiting, [])  # It waits for a call in flight.
+        gate.leave(0)
+        thread.join(5)
+        self.assertEqual(waiting, [True])
+        gate.leave(1)
+        gate.leave(bench.RESERVE)
+        self.assertFalse(gate.enter())
+        self.assertTrue(gate.closed)
+
+    def test_crash_counts_in_full_and_stops_the_run(self):
+        gates, real = [], bench.Gate
+
+        def make(spent):
+            gates.append(real(spent))
+            return gates[-1]
+
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(bench, "Gate", make),
+            patch.object(bench, "WORKERS", 1),
+            patch.object(bench.live, "docker", lambda image: local),
+            patch.object(bench.Trial, "run", side_effect=RuntimeError("bug")) as run,
+        ):
+            paths = [str(Path(tmp) / name) for name in ("rows", "purse")]
+            with self.assertRaises(RuntimeError):
+                bench.main("image", *paths, "2")
+        self.assertEqual(run.call_count, 1)
+        (gate,) = gates
+        found = (gate.active, gate.closed, gate.spent)
+        self.assertEqual(found, (0, True, bench.RESERVE))
+
+    def test_whole_run_stops_at_the_limit_and_resumes(self):
+        def ask(model, prompt, purse, label):
+            purse.settle(purse.reserve(label, bench.RESERVE), 60_000)
+            return Reply({}, 60_000, 1.0)
+
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(bench.live, "docker", lambda image: local),
+            patch.object(bench.Trial.__init__, "__defaults__", (ask,)),
+            redirect_stdout(StringIO()) as out,
+        ):
+            paths = [str(Path(tmp) / name) for name in ("rows", "purse")]
+            bench.main("image", *paths, "2")
+            self.assertEqual(len(bench.load(Path(paths[0]))), 2)
+            bench.main("image", *paths)
+            self.assertEqual(len(bench.load(Path(paths[0]))), 4)
+            self.assertEqual(bench.used(paths[1]), 240_000)
+        self.assertIn("stopped early", out.getvalue())

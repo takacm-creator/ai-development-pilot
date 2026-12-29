@@ -3,6 +3,9 @@
 None of this may ever appear in a prompt, except the one variant under review.
 """
 
+import bench_hard
+from tasks import TASKS
+
 IPV4 = '''"""Validate dotted-decimal IPv4 addresses."""
 
 
@@ -211,6 +214,13 @@ CRITERIA = {
         "A8": "very long input returns False quickly and never raises",
     },
 }
+
+
+SPECS = TASKS | bench_hard.SPECS
+REFERENCE |= bench_hard.REFERENCE
+DEFECTS |= bench_hard.DEFECTS
+HIDDEN |= bench_hard.HIDDEN
+CRITERIA |= bench_hard.CRITERIA
 
 
 def variants(issue):

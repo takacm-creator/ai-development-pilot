@@ -49,6 +49,13 @@ def clean(note):
     return re.sub(r"[^ -~]", "?", line)[:300]
 
 
+def forbidden(history):
+    """Tell whether the build check refused every version for what it uses."""
+    logs = [e["data"].get("log", "") for e in history if e["role"] == "build"]
+    rule = re.compile(r"^\w+\.py: line \d+: .* not allowed$", re.MULTILINE)
+    return bool(logs) and all(rule.search(log) for log in logs)
+
+
 def reason(report, summary):
     """Return a fixed code for the owner, and the reviewer's remark for a doubt."""
     if not report or not report["history"]:
@@ -62,8 +69,11 @@ def reason(report, summary):
         return "limit", ""
     if time.time() >= report["deadline"]:
         return "time", ""
+    if error == live.REPEATED and forbidden(report["history"]):
+        return "forbidden", ""
     if failed(last) and report["corrections"] >= 2:
-        return "corrections", ""
+        refused = last["role"] == "build" and forbidden(report["history"])
+        return ("forbidden" if refused else "corrections"), ""
     technical = error.startswith(("runner:", "model:")) and "JSON" not in error
     return ("fault" if technical else "unusable"), ""
 
