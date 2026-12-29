@@ -106,6 +106,13 @@ input: a wrong test sends correct code back for rework. Put every check in an or
 test method: no async tests, no skips and no setUpClass or setUpModule."""
 
 
+def clean(note):
+    """Reduce model text to one line that cannot leave a Markdown code span."""
+    line = " ".join(note.splitlines()).replace("\t", " ").strip()
+    line = re.sub(r"[^ -~]", "?", line.replace("`", "'").replace("|", "/"))
+    return line if len(line) <= 300 else line[:297] + "..."
+
+
 def docker(image):
     def runner(stage, files):
         result = run(stage, image, files)

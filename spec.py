@@ -38,7 +38,7 @@ def check(draft, reference, runner=local):
         raise ValueError(found["mismatch"] or found["log"])
     # Without the label: the owner adds it after reading the table.
     query = urlencode({"title": title, "body": body}, quote_via=quote)
-    link = f"https://github.com/{publisher.REPO}/issues/new?{query}"
+    link = f"https://github.com/{publisher.PROJECTS[0].repo}/issues/new?{query}"
     if len(link) > 7000:
         raise ValueError("the draft is too long for a link")
     return link
