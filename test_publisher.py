@@ -384,6 +384,49 @@ class ExchangeTests(unittest.TestCase):
             with self.subTest(status), self.assertRaises(Refused):
                 publisher.GitHub._json(SimpleNamespace(status_code=status))
 
+    def test_short_error_does_not_refuse_a_good_result(self):
+        github = object.__new__(publisher.GitHub)
+        github.repo = "x/y"
+
+        def ask(*codes, missing=False, post=False):
+            left = [
+                SimpleNamespace(
+                    status_code=code, json=lambda: "found", raise_for_status=int
+                )
+                for code in codes
+            ]
+            answer = lambda *_, **__: left.pop(0)
+            github.http = SimpleNamespace(get=answer, post=answer)
+            if post:
+                return github.post("git/trees"), len(left)
+            return github.get("pulls", missing=missing), len(left)
+
+        with patch.object(publisher.time, "sleep"):
+            self.assertEqual(ask(404, 410, 200), ("found", 0))
+            self.assertEqual(ask(404, 200, missing=True), (None, 1))
+            self.assertEqual(ask(404, 200, post=True), ("found", 0))
+            with self.assertRaises(Refused):
+                ask(404, 404, 404)
+
+    def test_short_error_of_the_disk_does_not_refuse_a_good_result(self):
+        path = self.dirs["outbox"] / "good.json"
+        path.write_text("{}", encoding="utf-8")
+        real, errors = os.open, [OSError("busy"), OSError("busy")]
+
+        def busy(*args, **more):
+            if errors:
+                raise errors.pop()
+            return real(*args, **more)
+
+        with (
+            patch.object(publisher.time, "sleep"),
+            patch.object(publisher.os, "open", busy),
+        ):
+            self.assertEqual(publisher.read(path), {})
+        path.unlink()
+        with patch.object(publisher.time, "sleep"), self.assertRaises(Refused):
+            publisher.read(path)
+
     def test_two_open_issues_cannot_use_one_module(self):
         self.github.issues[13] = make(13)
         (first,) = self.intake()

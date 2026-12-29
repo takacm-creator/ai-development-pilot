@@ -118,11 +118,12 @@ class Project:
     repo: str
     id: int
     change: bool = False  # True: jobs change the existing project.
+    preview: int = 0  # Port of the server where the owner can look at the result.
 
 
 PROJECTS = (
     Project("", f"{LOGIN}/ai-development-pilot", 1501959851),
-    Project("webapp", f"{LOGIN}/ai-webapp-pilot", 1516811406, change=True),
+    Project("webapp", f"{LOGIN}/ai-webapp-pilot", 1516811406, True, preview=8090),
 )
 CHANGE_GATES = ["build", "tests", "browser", "qa", "review"]
 COUNTED = {"tests", "browser", "qa", "tests_before", "browser_before", "skipped"}
@@ -220,13 +221,20 @@ class GitHub:
         reply.raise_for_status()
         return reply.json()
 
-    def get(self, path, missing=False):
-        reply = self.http.get(
-            f"{API}/repos/{self.repo}/{path}", timeout=15, allow_redirects=False
-        )
-        if missing and reply.status_code == 404:
-            return None
+    def _ask(self, method, path, missing=False, **more):
+        """A wrong "not found" would refuse a good result for good, so ask again."""
+        url = f"{API}/repos/{self.repo}/{path}"
+        for wait in (2, 5, 0):
+            reply = method(url, allow_redirects=False, **more)
+            if missing and reply.status_code == 404:
+                return None
+            if reply.status_code not in (404, 410) or not wait:
+                break
+            time.sleep(wait)
         return self._json(reply)
+
+    def get(self, path, missing=False):
+        return self._ask(self.http.get, path, missing, timeout=15)
 
     def archive(self, sha):
         """Download one commit. GitHub redirects to a host that gets no token."""
@@ -240,14 +248,7 @@ class GitHub:
         return data
 
     def post(self, path, **data):
-        return self._json(
-            self.http.post(
-                f"{API}/repos/{self.repo}/{path}",
-                json=data,
-                timeout=30,
-                allow_redirects=False,
-            )
-        )
+        return self._ask(self.http.post, path, json=data, timeout=30)
 
     def editors(self, number):
         """User ids of everyone who changed the issue text. None for unknown."""
@@ -478,6 +479,18 @@ def write(path, data):
 
 
 def read(path):
+    """Read a result. A short error of the disk must not refuse it for good."""
+    for wait in (1, 3):
+        try:
+            return read_once(path)
+        except Refused as error:
+            if not isinstance(error.__cause__, OSError):
+                raise
+            time.sleep(wait)
+    return read_once(path)
+
+
+def read_once(path):
     """The other account writes this file, so take nothing about it on trust."""
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
@@ -493,15 +506,18 @@ def read(path):
 
 
 def alone(github, inbox, receipts, number):
-    """Two changes of one project at the same time could contradict each other."""
+    """Two changes of one project at the same time could contradict each other.
+
+    An open pull request of the same issue counts, too: its preview must not be
+    replaced by the one of another version.
+    """
     for path in inbox.glob("[0-9]*.json"):
         other = int(path.name.partition("-")[0])
         busy = other != number and not (receipts / path.name).exists()
         require(not busy, f"it waits until issue {other} is done")
     for pull in pages(github, "pulls?state=open"):
-        found = re.match(r"ai/issue-(\d+)-", pull["head"]["ref"])
-        mine = not found or int(found[1]) == number
-        require(mine, "it waits until the open pull request is merged or closed")
+        other = pull["head"]["ref"].startswith("ai/issue-")
+        require(not other, "it waits until the open pull request is merged or closed")
 
 
 def outdated(github, path):
@@ -510,7 +526,18 @@ def outdated(github, path):
     return job["base"] != github.get("branches/main")["commit"]["sha"]
 
 
-def intake(github, inbox, say=print, receipts=None):
+def has_result(path, aside):
+    """Tell whether the outbox holds a result of the job that was set aside."""
+    if not os.path.lexists(path):
+        return False
+    try:
+        result, job = read(path), json.loads(aside.read_text(encoding="utf-8"))
+        return result["base"] == job["base"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return True  # Keep it. Its refusal will tell the owner.
+
+
+def intake(github, inbox, say=print, receipts=None, preview=0):
     """Save approved issues and set withdrawn ones aside. Count unexpected errors.
 
     The jobs of a project come with `receipts`. They are taken one at a time.
@@ -534,8 +561,12 @@ def intake(github, inbox, say=print, receipts=None):
             if change and not done and not path.exists():
                 alone(github, inbox, receipts, number)
                 # Without a result, start again from the present state of main.
-                finished = os.path.lexists(inbox.parent / "outbox" / path.name)
-                if aside.exists() and not finished and outdated(github, aside):
+                found = inbox.parent / "outbox" / path.name
+                if (
+                    aside.exists()
+                    and not has_result(found, aside)
+                    and outdated(github, aside)
+                ):
                     aside.unlink()
             if aside.exists():
                 aside.replace(path)
@@ -543,7 +574,7 @@ def intake(github, inbox, say=print, receipts=None):
                 continue
             base = github.get("branches/main")["commit"]["sha"]
             if change:
-                work |= snapshot(github, base)
+                work |= snapshot(github, base) | {"preview": preview}
             write(path, {"issue": number, "base": base, **work})
             say(f"issue {number}: accepted")
         except Refused as reason:
@@ -643,6 +674,9 @@ def verify_change(job, result):
         and all(counts[name] for name in COUNTED - {"skipped"}),
         "the number of tests is missing",
     )
+    shown = result.get("preview", False)
+    usable = type(shown) is bool and (not shown or job.get("preview"))
+    require(usable, "the preview is not usable")
     return changes
 
 
@@ -842,11 +876,31 @@ def describe_change(job, result):
         warning += "\n\n**Fewer tests passed than before this change.**"
     if counts["skipped"]:
         warning += f"\n\n**Tests that were skipped: {counts['skipped']}.**"
+    look = "There is no preview for this change."
+    steps = [
+        "Wait for GitHub's green tick. It builds and tests everything again.",
+        (
+            "If the result is what you asked for, merge. If not, close this pull"
+            " request and make the issue clearer."
+        ),
+    ]
+    if result.get("preview"):
+        steps.insert(0, "Look at the page.")
+        look = f"""1. Open the PuTTY window of `aiadmin` and leave it open.
+2. On the same computer, open http://localhost:{job["preview"]} in a private browser window, so that nothing from an older version is mixed in.
+3. Try what you asked for.
+
+The page shows exactly the files of this pull request. It disappears after the merge. If it does not open although the window is connected, the preview has ended. Nobody can open it from the internet."""
+    decision = "\n".join(f"{n}. {step}" for n, step in enumerate(steps, 1))
     return f"""Closes #{job["issue"]}.
 
 ## What you asked for
 
 {quoted}
+
+## Look at the page
+
+{look}
 
 ## What changes
 
@@ -874,8 +928,7 @@ Tests and an AI review can both miss a mistake. Nobody has looked at the page ye
 
 ## Your decision
 
-1. Wait for GitHub's green tick. It builds and tests everything again.
-2. If the result is what you asked for, merge. If not, close this pull request and make the issue clearer.
+{decision}
 
 <details><summary>Technical details</summary>
 
@@ -1005,6 +1058,11 @@ def settle(github, job, found):
     """Publish one result, or explain on the issue why there is none."""
     try:
         result = read(found)
+        if "paths" in job and isinstance(result, dict):
+            # The worker does the job again, see project.finished().
+            earlier = result.get("base", job["base"]) != job["base"]
+            if earlier:
+                raise Waiting("the result belongs to an earlier approval")
         ended = isinstance(result, dict) and result.get("stage") == "blocked"
         return (comment if ended else publish)(github, job, result)
     except Waiting:
@@ -1052,7 +1110,7 @@ def serve(key, project, exchange, receipts):
         try:
             hold(False)
             own = receipts if project.change else None
-            problems = intake(github, inbox, receipts=own)
+            problems = intake(github, inbox, receipts=own, preview=project.preview)
             return problems + deliver(github, inbox, outbox, receipts)
         finally:
             hold(True)

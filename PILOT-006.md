@@ -94,22 +94,29 @@ The worker runs from its own checkout in `~/pilot-worker` as a user service of `
 5. Hermes edits a copy of the project. Its tools run in a container without network, key or Docker socket. The worker looks at every container it sees during the run and accepts the result only if network, rights, mounts and variable names are the expected ones. It looks once a second, so this is a second safeguard behind the configuration and not a proof.
 6. When every container of the agent is gone, the worker reads the change from the copy itself. It does not use the agent's summary. It refuses links, protected files, files outside the allowed folders, files that would replace a folder, and a change that is too large for the reviewer to read completely.
 7. It lays the files out in a fresh folder, builds the image, and runs the unit tests and then the browser tests against the finished website. A run in which no test was counted is a failure. The numbers come from the output of the test programs.
-8. A second model writes extra tests. They run together with the existing ones, but do not become part of the pull request. A third model reviews the change and can stop it. Both are told which files they do not see.
-9. The publisher checks the same rules again. GitHub must calculate the same tree that was tested.
+8. A second model writes extra tests. They run together with the existing ones, but do not become part of the pull request. If one of them fails, that model decides whether its test or the code is wrong. It can correct its own tests twice per round before the report goes to the developer. It can also wrongly weaken a test, and the pull request does not show such corrections. A third model reviews the change and can stop it. Both are told which files they do not see.
+9. The worker keeps the finished website running as a preview, on a port that only the server itself can reach. The owner opens it through his SSH connection. The preview cannot open web pages and has no name server.
+10. The publisher checks the same rules again. GitHub must calculate the same tree that was tested. The pull request says how to open the preview, or that there is none.
 
-A failed check goes back to Hermes with its report, at most twice. A new model call starts only within the first hour and only if its reservation still fits into US$0.40. One call can cost more than its reservation, so this is not a hard limit. Each round of the agent has 15 minutes. A step that fills the server's disk is stopped, except while an image is built. After the job only the log, the costs and the result stay on the server. An interrupted job is not repeated. Before the worker looks for a project job, it removes what a killed run has left. It gets there only when the pilot itself has no job waiting.
+A failed check goes back to Hermes with its report, at most twice. A new model call starts only within the first hour and only if its reservation still fits into US$0.40. One call can cost more than its reservation, so this is not a hard limit. Each round of the agent has 15 minutes. A step that fills the server's disk is stopped, except while an image is built. After the job only the log, the costs and the result stay on the server. An interrupted job is not repeated. Every run of the worker first removes what a killed run has left and tries again next time if something remains.
 
-Known limits, found by the third review and to be fixed later:
+If an issue is approved again with the same text after other changes were merged, a result that is already finished is still published from its old base. Otherwise the job is done again from the new `main`. An issue that already has its pull request or comment needs a changed text for a new job, and that job waits until the open pull request is merged or closed.
 
-- If an issue is approved again with the same text after other changes were merged, its old result can be refused because of "another base". Change the text of the issue as well; that starts a new job.
-- After a killed run, a copy of the project or an unused image can stay on the server in rare cases.
-- A short error while GitHub is asked or a result is read can refuse a good result for good. The owner then finds a comment on the issue. Other errors of GitHub are tried again and appear only in the server's log.
+The preview of a project replaces the one before. It ends a few minutes after its issue is closed, for example by the merge, or after its text changes. If the worker is busy, it ends after the running job. It also ends when the server's disk is nearly full. To open it, the owner's SSH connection forwards port 8090: in PuTTY under Connection, SSH, Tunnels with source port `8090` and destination `127.0.0.1:8090`. A phone cannot open it.
+
+Known limits:
+
+- A request that GitHub answers with "not found", or a result that cannot be read, is tried again for a few seconds. After that, a good result can still be refused. The owner then finds a comment on the issue. Other errors of GitHub are tried again and appear only in the server's log.
+- The preview shows only what the `web` image contains. A project that needs a database or another service has no such service in the preview.
+- It is not tested whether a preview can send data out one way, without getting an answer. In the practice project only nginx runs there, and no AI can change its settings as long as the owner does not open their folder. Test this, or put a relay in front of the preview, before a project with its own server program uses it.
+- The scripts of the page run in the owner's browser, which has internet access. Use a private window.
+- Update the worker only while no project job is waiting or running. Otherwise a job that the old version left unfinished can be done and paid again.
 
 The project needs a Dockerfile with the parts `unit` (packages in `/app/node_modules`), `web` (port 8080, with `wget`) and `browser` (uses `BASE_URL`). It must copy the project files only after the packages are installed, and every later `RUN` needs `--network=none`. The worker does not check this, because only the owner can change the Dockerfile.
 
 Live jobs on 29 December 2026, with the lamp shop and without GitHub: a discount for larger orders, repeated after each larger change of this program. No correction, US$0.005 to US$0.006 and about 7 minutes each. Four browser tests that no model had seen passed every time. This is one small task.
 
-Still missing: a preview for the owner, checks for passwords and unsafe packages, and corrections on an open pull request.
+Still missing: checks for passwords and unsafe packages, and corrections on an open pull request.
 
 ## Model comparison
 

@@ -5,12 +5,16 @@ GitHub, Docker and the models are stand-ins. Nothing is sent and nothing is paid
 
 import base64
 import hashlib
+import http.server
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -107,6 +111,7 @@ class FakeDocker:
     def __init__(self, **outcomes):
         self.outcomes = {"build": [(0, "")], "unit": [], "browser": []} | outcomes
         self.built, self.closed, self.extra = [], 0, False
+        self.shown, self.stopped = [], 0
         self.first = {"unit": NODE.format(4), "browser": PLAY.format(4)}
 
     def __call__(self, name):
@@ -132,14 +137,21 @@ class FakeDocker:
     def hand_over(self, folder):
         assert folder.is_dir()
 
+    def preview(self, port, job):
+        self.shown.append((port, job))
+
+    def stop(self):
+        self.stopped += 1
+
     def unit(self):
         return self._next("unit", (0, NODE.format(6 if self.extra else 4)))
 
     def browser(self):
         return self._next("browser", (0, PLAY.format(5 if self.extra else 4)))
 
-    def close(self):
+    def close(self, keep=False):
         self.closed += 1
+        self.kept = keep
 
 
 class ProjectTests(unittest.TestCase):
@@ -161,6 +173,7 @@ class ProjectTests(unittest.TestCase):
             self.dirs["inbox"],
             self.said.append,
             receipts=self.dirs["receipts"],
+            preview=8090,
         )
         self.assertEqual(problems, 0, self.said)
         return sorted(self.dirs["inbox"].glob("[0-9]*.json"))
@@ -200,6 +213,7 @@ class ProjectTests(unittest.TestCase):
                 None,
                 load=project.load,
                 work=project.work,
+                finished=project.finished,
                 docker=self.docker,
                 ask=ask,
                 agent=agent,
@@ -459,7 +473,7 @@ class ProjectTests(unittest.TestCase):
             ({"changes": {"tests/unit": "x"}}, "replace a file or folder"),
             ({"notes": ["`x`"]}, "remarks"),
             ({"spent": -1}, "cost"),
-            ({"base": "c" * 40}, "another base"),
+            ({"preview": 8090}, "the preview is not usable"),
         ):
             found.write_text(json.dumps(good | change), encoding="utf-8")
             self.github.comments.clear()
@@ -525,7 +539,7 @@ class ProjectTests(unittest.TestCase):
         with patch.object(self.github, "get", get):
             # A finished result belongs to its old base, so that job stays as it is.
             name = next(self.dirs["inbox"].glob("5-*.withdrawn")).stem + ".json"
-            (self.dirs["outbox"] / name).write_text("{}")
+            (self.dirs["outbox"] / name).write_text(json.dumps({"base": BASE}))
             (path,) = self.intake()
             self.assertEqual(json.loads(path.read_text("utf-8"))["base"], BASE)
             (self.dirs["outbox"] / name).unlink()
@@ -533,6 +547,220 @@ class ProjectTests(unittest.TestCase):
             (path,) = self.intake()
         self.assertTrue(path.name.startswith("5-"))
         self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["base"], moved)
+
+    def test_job_with_a_new_base_does_not_meet_its_old_result(self):
+        (path,) = self.intake()
+        self.assertTrue(self.work(NEW))
+        old = json.loads((self.dirs["outbox"] / path.name).read_text("utf-8"))
+        job, moved = json.loads(path.read_text(encoding="utf-8")), "e" * 40
+        path.write_text(json.dumps(job | {"base": moved}), encoding="utf-8")
+        self.github.commits[moved] = self.github.commits[BASE]
+        self.assertEqual(self.deliver(), 0)
+        self.assertIn("an earlier approval", self.said[-1])
+        self.assertEqual((self.github.comments, self.github.pulls), ([], []))
+        self.docker = FakeDocker()
+        self.assertTrue(self.work(NEW))  # Done again, not reported as interrupted.
+        new = json.loads((self.dirs["outbox"] / path.name).read_text("utf-8"))
+        self.assertEqual((old["base"], new["base"]), (BASE, moved))
+        self.assertTrue(project.finished(path, self.dirs["outbox"]))
+
+    def test_preview_is_offered_in_the_pull_request(self):
+        (path,) = self.intake()
+        self.work(NEW)
+        self.assertEqual(self.docker.shown, [(8090, path.stem)])
+        self.assertEqual(self.deliver(), 0, self.said)
+        body = next(d["body"] for p, d in self.github.posts if p == "pulls")
+        self.assertIn("open http://localhost:8090 in a private", body)
+        self.assertNotIn("no preview", body)
+
+    def test_result_survives_a_failed_preview(self):
+        self.intake()
+        gone = []
+
+        def fails(port, job):
+            raise project.RunnerError("the preview does not answer")
+
+        with (
+            patch.object(self.docker, "preview", fails),
+            patch.object(project, "unshow", gone.append),
+        ):
+            self.assertTrue(self.work(NEW))
+        self.assertEqual(gone, ["pilot-preview-8090"])
+        self.assertEqual(self.deliver(), 0, self.said)
+        body = next(d["body"] for p, d in self.github.posts if p == "pulls")
+        self.assertIn("There is no preview for this change.", body)
+        self.assertIn("1. Wait for GitHub's green tick.", body)
+        self.assertNotIn("localhost", body)
+
+    def test_failed_note_about_the_preview_loses_nothing(self):
+        self.intake()
+        real, saved = publisher.write, []
+
+        def full(path, data):
+            if path.name == "result.json":
+                saved.append(path)
+                if len(saved) == 2:
+                    raise OSError("disk full")
+            real(path, data)
+
+        with patch.object(publisher, "write", full):
+            self.assertTrue(self.work(NEW))
+        self.assertEqual(len(saved), 2)
+        self.assertEqual(self.deliver(), 0, self.said)
+        self.assertEqual(len(self.github.pulls), 1)
+
+    def test_open_pull_request_keeps_its_preview(self):
+        self.intake()
+        self.work(NEW)
+        self.deliver()
+        self.github.issues[5]["body"] += "Clearer.\n"
+        self.assertEqual(self.intake(), [])  # No second job, so no other preview.
+        self.assertIn("until the open pull request is merged", " ".join(self.said))
+        with patch.object(self.github, "pulls", []):
+            self.assertEqual(len(self.intake()), 1)
+
+    def test_preview_without_a_port_is_refused(self):
+        (path,) = self.intake()
+        job = json.loads(path.read_text(encoding="utf-8"))
+        self.work(NEW)
+        (found,) = self.dirs["outbox"].glob("*.json")
+        result = json.loads(found.read_text(encoding="utf-8"))
+        self.assertTrue(result["preview"])
+        with self.assertRaisesRegex(Refused, "preview"):
+            publisher.verify_change(job | {"preview": 0}, result)
+
+    @unittest.skipUnless(shutil.which("curl"), "needs curl")
+    def test_answer_of_a_preview(self):
+        class Site(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.server.code:
+                    self.send_response(self.server.code)
+                    self.send_header("Location", "/login")
+                    self.end_headers()
+                    return
+                try:  # One byte now and then, without an end.
+                    for _ in range(40):
+                        self.wfile.write(b"H")
+                        time.sleep(0.5)
+                except OSError:
+                    pass
+
+            def log_message(self, *_):
+                pass
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site) as site:
+            site.daemon_threads = True
+            site.block_on_close = False
+            threading.Thread(target=site.serve_forever, daemon=True).start()
+            port = site.server_address[1]
+            for code, wanted in ((200, True), (302, True), (404, False), (500, False)):
+                site.code = code
+                self.assertEqual(project.answers(port), wanted, code)
+            site.code, start = 0, time.monotonic()
+            self.assertFalse(project.answers(port))
+            self.assertLess(time.monotonic() - start, 11)
+            site.shutdown()
+        self.assertFalse(project.answers(port))
+
+    def test_stopped_job_shows_no_preview(self):
+        self.intake()
+        self.assertFalse(self.work(project.RunnerError("x"), replies=()))
+        self.assertEqual(self.docker.shown, [])
+
+    def test_preview_is_closed_to_the_outside(self):
+        ran, asked = [], []
+        with (
+            patch.object(project, "ready"),
+            patch.object(project, "unshow", asked.append),
+            patch.object(project, "answers", lambda port: True),
+            patch.object(
+                project.Docker,
+                "_run",
+                lambda _, words, **__: ran.append(words) or (0, ""),
+            ),
+        ):
+            project.Docker("pilot-5-a").preview(8090, "5-abc")
+        self.assertEqual(asked, ["pilot-preview-8090"])  # The one before goes first.
+        tag, net, start = ran
+        self.assertEqual(tag, ["tag", "pilot-5-a-web", "pilot-preview-8090"])
+        self.assertIn("com.docker.network.bridge.enable_ip_masquerade=false", net)
+        self.assertEqual(start[start.index("--publish") + 1], "127.0.0.1:8090:8080")
+        self.assertIn("--dns=127.0.0.1", start)
+        self.assertTrue(set(project.LIMITS) <= set(start))
+
+    def test_preview_that_does_not_answer_is_an_error(self):
+        clock = iter(range(0, 1000, 10))
+        with (
+            patch.object(project, "ready"),
+            patch.object(project, "unshow"),
+            patch.object(project, "answers", lambda port: False),
+            patch.object(project.time, "sleep"),
+            patch.object(project.time, "monotonic", lambda: next(clock)),
+            patch.object(project.Docker, "_run", lambda *_, **__: (0, "")),
+            self.assertRaisesRegex(project.RunnerError, "does not answer"),
+        ):
+            project.Docker("pilot-5-a").preview(8090, "5-abc")
+
+    def test_preview_ends_with_its_issue(self):
+        one, two, left = (f"pilot-preview-809{n}" for n in range(3))
+        listed = f"{one} 5-abc\n{two} 6-def\n"
+        for shown, nets, free, wanted in (
+            (listed, f"{one}\n{two}\n", project.FREE, [one]),
+            (listed, f"{one}\n{two}\n{left}\n", project.FREE, [one, left]),
+            (listed, "", 1, [one, two]),  # The disk is nearly full.
+            ("", None, project.FREE, []),
+            (None, f"{two}\n", project.FREE, []),  # Docker gave no answer.
+        ):
+            gone, answer = [], {"ps": shown, "network": nets}
+            usage = SimpleNamespace(free=free)
+            with (
+                patch.object(project, "quiet", lambda w, a=answer: a[w[0]]),
+                patch.object(project, "unshow", gone.append),
+                patch.object(project.shutil, "disk_usage", lambda _, u=usage: u),
+            ):
+                project.expire({"6-def"})
+            self.assertEqual(gone, wanted)
+
+    def test_containers_go_before_the_copy_and_images_last(self):
+        folder, steps = self.root / "job", []
+        project.lay_out(folder / "copy", tree())
+
+        class Tool:
+            def stop(self):
+                steps.append("stop")
+
+            def hand_over(self, copy):
+                steps.append("hand over")
+
+            def close(self, keep):
+                steps.append(f"close, keep {keep}")
+
+        project.close(Tool(), folder)
+        self.assertEqual(steps, ["stop", "hand over", "close, keep False"])
+        self.assertTrue((folder / "closed").exists())
+        (folder / "closed").unlink()
+        steps.clear()
+        with patch.object(project, "tidy", lambda _: False):
+            project.close(Tool(), folder)
+        self.assertEqual(steps, ["stop", "close, keep True"])
+        self.assertFalse((folder / "closed").exists())
+
+    def test_job_is_closed_only_when_nothing_is_left(self):
+        def look(images, nets):
+            def quiet(words):
+                return {"images": images, "network": nets}.get(words[0], "")
+
+            with (
+                patch.object(project, "ready"),
+                patch.object(project, "quiet", quiet),
+                patch.object(project.Docker, "_run", lambda *_, **__: (1, "error")),
+            ):
+                project.Docker("pilot-1-a").close()
+
+        look("", "")
+        for images, nets in (("abc\n", ""), ("", "abc\n"), (None, ""), ("", None)):
+            with self.subTest((images, nets)), self.assertRaises(project.RunnerError):
+                look(images, nets)
 
     def test_changed_issue_is_not_published(self):
         self.intake()
@@ -588,6 +816,34 @@ class ProjectTests(unittest.TestCase):
         replies = [WRITTEN, WRITTEN | {"verdict": "test", "unit": "better"}, PASS]
         self.assertTrue(self.work(NEW, replies=replies))
         self.assertIn("WRONG TEST", self.prompts[2])
+
+    def test_tester_may_be_wrong_twice(self):
+        fails = [(1, "WRONG TEST"), (1, "WRONG AGAIN")]
+        self.docker = FakeDocker(unit=[(0, NODE.format(4)), *fails])
+        self.intake()
+        again = WRITTEN | {"verdict": "test"}
+        self.assertTrue(self.work(NEW, replies=[WRITTEN, again, again, PASS]))
+        self.assertIn("WRONG AGAIN", self.prompts[3])
+
+    def test_developer_and_tester_disagree(self):
+        self.docker = FakeDocker(unit=[(0, NODE.format(4)), (1, "FOUND IT")])
+        self.intake()
+        replies = [WRITTEN, WRITTEN | {"verdict": "code"}]
+        self.assertFalse(self.work(NEW, {}, replies=replies))
+        body = self.stopped()
+        self.assertIn(publisher.STOPS["unusable"][0], body)
+        self.assertIn(project.DISAGREE, body)
+
+    def test_remark_belongs_to_the_version_that_came_back(self):
+        # The first version fails its own tests, the second only an extra test.
+        self.docker = FakeDocker(unit=[(1, "no"), (0, NODE.format(4)), (1, "FOUND IT")])
+        self.intake()
+        second = {"src/lib/shop.ts": "export const a = 3;\n"}
+        replies = [WRITTEN, WRITTEN | {"verdict": "code"}]
+        self.assertFalse(self.work(NEW, second, NEW, replies=replies))
+        body = self.stopped()
+        self.assertIn(publisher.STOPS["unusable"][0], body)
+        self.assertNotIn(project.DISAGREE, body)
 
     def test_mistake_found_by_the_tester_goes_back(self):
         self.docker = FakeDocker(unit=[(0, NODE.format(4)), (1, "FOUND IT")])
@@ -761,8 +1017,8 @@ class ProjectTests(unittest.TestCase):
         self.intake()
         real = self.docker.close
 
-        def broken():
-            real()
+        def broken(keep):
+            real(keep)
             raise project.RunnerError("something may be left")
 
         with patch.object(self.docker, "close", broken):
