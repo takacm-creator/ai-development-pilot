@@ -68,6 +68,25 @@ class AskTests(unittest.TestCase):
             + ["-t", "todo", "--ignore-rules", "--usage-file"],
         )
 
+    def test_picture_must_be_seen_by_the_model_itself(self):
+        def look(*plan):
+            (self.dir / "plan").write_text(json.dumps(plan))
+            picture = self.dir / "look.jpg"
+            return models.ask("lab/model", "question", self.purse, "5:look", picture)
+
+        seen = {"report": {"api_calls": 2, "auxiliary": {"by_task": {"title": {}}}}}
+        self.assertEqual(look(seen).data, {"ok": True})
+        args = json.loads((self.dir / "calls").read_text())
+        self.assertEqual(args[args.index("-t") + 1], "vision")
+        blind = {"report": {"api_calls": 1}}
+        helped = {"report": {"api_calls": 3, "auxiliary": {"by_task": {"vision": {}}}}}
+        reply = look(blind, seen)
+        self.assertEqual((reply.data, reply.cost), ({"ok": True}, 2470))
+        for step in (blind, helped, {}):
+            with self.subTest(step), self.assertRaises(models.ModelError) as caught:
+                look(step)
+            self.assertEqual(caught.exception.cost, 2470)
+
     def test_one_retry_for_text_and_both_are_charged(self):
         reply = self.ask({"text": "Sure!"}, {})
         self.assertEqual((reply.data, reply.cost), ({"ok": True}, 2470))

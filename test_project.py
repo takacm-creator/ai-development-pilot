@@ -134,6 +134,10 @@ class FakeDocker:
     def workshop(self):
         return "workshop"
 
+    def picture(self, mark):
+        self.mark = mark
+        return b"picture", ""
+
     def hand_over(self, folder):
         assert folder.is_dir()
 
@@ -166,6 +170,7 @@ class ProjectTests(unittest.TestCase):
         self.purse = Purse(self.root / "purse.sqlite", 4_900_000)
         self.github, self.said, self.prompts = ProjectGitHub(), [], []
         self.docker = FakeDocker()
+        self.looks, self.look_prompts = [], []  # What the design check answers.
 
     def intake(self):
         problems = publisher.intake(
@@ -199,7 +204,14 @@ class ProjectTests(unittest.TestCase):
                 target.write_bytes(text.encode())
             return 300
 
-        def ask(model, prompt, purse, label):
+        def ask(model, prompt, purse, label, picture=None):
+            if picture:
+                self.assertEqual(model, "mistralai/mistral-5-flash")
+                self.assertEqual(picture.read_bytes(), b"picture")
+                self.look_prompts.append(prompt)
+                look = self.looks.pop(0) if self.looks else PASS
+                self.assertNotIn(self.docker.mark, prompt.replace(str(picture), ""))
+                return Reply({"code": self.docker.mark} | look, 100, 1.0)
             self.prompts.append(prompt)
             reply = waiting.pop(0)
             if isinstance(reply, Exception):
@@ -272,8 +284,9 @@ class ProjectTests(unittest.TestCase):
             "| `tests/unit/new.test.ts` | new |",
             "No existing test was changed.",
             "| Tests of the project | 4 passed (before: 4) |",
+            "phone, by an AI model | nothing broken found |",
             "| Extra tests by a second AI model | 3 passed |",
-            "Corrections used: 0 of 2. Estimated model cost: US$0.0005.",
+            "Corrections used: 0 of 2. Estimated model cost: US$0.0006.",
         ):
             self.assertIn(text, body)
         self.assertNotIn("May change", body)
@@ -292,7 +305,180 @@ class ProjectTests(unittest.TestCase):
         # Only the log and the result stay on the server.
         (folder,) = self.dirs["state"].iterdir()
         kept = sorted(p.name for p in folder.iterdir())
-        self.assertEqual(kept, ["closed", "log.txt", "result.json", "started"])
+        names = ["closed", "log.txt", "look.jpg", "result.json", "started"]
+        self.assertEqual(kept, names)
+
+    def test_broken_page_goes_back_to_the_developer(self):
+        self.looks = [{"verdict": "block", "notes": ["The price is cut off."]}, PASS]
+        self.intake()
+        second = {"src/lib/shop.ts": "export const a = 3;\n"}
+        self.assertTrue(self.work(NEW, second))
+        self.assertIn("The price is cut off.", self.prompts[1])
+        self.assertIn("This is a correction", self.prompts[1])
+        # Nobody wrote extra tests for the broken page.
+        self.assertEqual((len(self.look_prompts), len(self.prompts)), (2, 4))
+
+    def test_developer_does_not_repair_the_broken_page(self):
+        self.looks = [{"verdict": "block", "notes": ["The price is cut off."]}]
+        self.intake()
+        self.assertFalse(self.work(NEW, {}, replies=[]))
+        body = self.stopped()
+        self.assertIn(publisher.STOPS["look"][0], body)
+        self.assertIn("Its remark: `The price is cut off.`", body)
+
+    def test_design_check_without_a_clear_answer_stops_the_job(self):
+        for number, look in enumerate(
+            ({}, {"verdict": "pass"}, {"verdict": "fine", "notes": []})
+        ):
+            with self.subTest(look):
+                self.setUp()
+                self.looks = [look]
+                self.intake()
+                self.assertFalse(self.work(NEW, replies=[]), number)
+                self.assertIn(publisher.STOPS["unusable"][0], self.stopped())
+
+    def test_missing_picture_is_a_technical_fault(self):
+        def fails(mark):
+            raise project.RunnerError("no Docker")
+
+        self.docker.picture = fails
+        self.intake()
+        self.assertFalse(self.work(NEW, replies=[]))
+        self.assertIn(publisher.STOPS["fault"][0], self.stopped())
+
+    def test_page_without_a_picture_goes_back_to_the_developer(self):
+        answers = [(b"", "FAILED page.goto: Timeout")] * 2 + [(b"picture", "")]
+
+        def picture(mark):
+            self.docker.mark = mark
+            return answers.pop(0)
+
+        self.docker.picture = picture
+        self.intake()
+        self.assertTrue(self.work(NEW, {"src/lib/shop.ts": "export const a = 3;\n"}))
+        self.assertIn("could not be photographed.\nFAILED page.goto", self.prompts[1])
+
+    def test_owner_reads_that_the_picture_was_missing(self):
+        self.docker.picture = lambda mark: (b"", "FAILED")
+        self.intake()
+        self.assertFalse(self.work(NEW, {}, replies=[]))
+        body = self.stopped()
+        self.assertIn(publisher.STOPS["unusable"][0], body)
+        self.assertIn(project.UNSEEN, body)
+
+    def test_unusable_remarks_about_the_look_are_refused(self):
+        for value in (None, "x", ["a"] * 4, ["x" * 301], ["a`b"], [1], [""]):
+            with self.subTest(value):
+                self.setUp()
+                self.intake()
+                self.assertTrue(self.work(NEW))
+                (path,) = self.dirs["outbox"].glob("*.json")
+                result = json.loads(path.read_text(encoding="utf-8"))
+                path.write_text(json.dumps(result | {"look": value}), encoding="utf-8")
+                self.deliver()
+                self.assertEqual(self.github.pulls, [])
+
+    def test_one_failed_photograph_is_repeated(self):
+        answers = [(b"", "FAILED"), (b"picture", "")]
+
+        def picture(mark):
+            self.docker.mark = mark
+            return answers.pop(0)
+
+        self.docker.picture = picture
+        self.intake()
+        self.assertTrue(self.work(NEW))
+        self.assertEqual(answers, [])
+
+    def test_model_must_read_the_code_in_the_picture(self):
+        wrong = PASS | {"code": "12"}
+        for looks, done in (([wrong, PASS], True), ([wrong, wrong], False)):
+            with self.subTest(done):
+                self.setUp()
+                self.looks = looks
+                self.intake()
+                replies = [WRITTEN, PASS] if done else []
+                self.assertEqual(self.work(NEW, replies=replies), done)
+                self.assertEqual(self.looks, [])
+                if not done:
+                    self.assertIn(publisher.STOPS["unusable"][0], self.stopped())
+
+    def test_words_around_the_code_do_not_matter(self):
+        self.docker.mark = ""
+        real = self.docker.picture
+
+        def picture(mark):
+            self.looks = [PASS | {"code": f"Check code {mark}"}]
+            return real(mark)
+
+        self.docker.picture = picture
+        self.intake()
+        self.assertTrue(self.work(NEW))
+        self.assertEqual(len(self.look_prompts), 1)
+
+    def test_remark_about_a_good_page_reaches_the_owner(self):
+        self.looks = [{"verdict": "pass", "notes": ["The price is small."]}]
+        self.intake()
+        self.assertTrue(self.work(NEW))
+        self.assertEqual(self.deliver(), 0, self.said)
+        body = next(d["body"] for p, d in self.github.posts if p == "pulls")
+        self.assertIn("- `The price is small.`", body)
+        self.assertIn("see the remarks below", body)
+        self.assertNotIn("nothing broken found", body)
+        (log,) = self.dirs["state"].glob("*/log.txt")
+        self.assertIn("The price is small.", log.read_text(encoding="utf-8"))
+
+    def test_every_check_is_required(self):
+        gates = ["build", "tests", "browser", "look", "qa", "review"]
+        self.assertEqual(publisher.CHANGE_GATES, gates)
+
+    def test_design_check_gets_the_wish_without_quoted_code(self):
+        body = "Blue.\r\n\r\n```css\r\nh1 { color: {blue} }\r\n```\r\n\r\n"
+        self.github.issues[5]["body"] = f"{body}May change: src, tests\r\n"
+        self.intake()
+        self.assertTrue(self.work(NEW))
+        (prompt,) = self.look_prompts
+        self.assertIn("Blue.\n\n(code)\n\nMay change", prompt)
+        self.assertIn("look.jpg", prompt)
+        self.assertNotIn("h1 {", prompt)
+
+    def test_picture_comes_from_the_finished_website(self):
+        calls = []
+
+        def run(words, payload=b"", name="none", seconds=120):
+            calls.append(words)
+            if "node" in words:
+                return 0, "noise\nSHEET " + base64.b64encode(b"jpeg").decode() + "\n"
+            return 0, ""
+
+        with patch.object(project, "ready"):
+            docker = project.Docker("pilot-5-a")
+        with patch.object(docker, "_run", run):
+            self.assertEqual(docker.picture("1234"), (b"jpeg", ""))
+            (shot,) = [words for words in calls if "node" in words]
+            self.assertIn("pilot-5-a-browser", shot)
+            self.assertIn("BASE_URL=http://pilot-5-a-site:8080", shot)
+            self.assertIn("CODE=1234", shot)
+            self.assertIn(["network", "create", "--internal", "pilot-5-a-net"], calls)
+            self.assertEqual(calls[-1], ["network", "rm", "pilot-5-a-net"])
+        for answer in (
+            (1, "FAILED"),
+            (1, "SHEET QQ=="),
+            (0, "no line"),
+            (0, "SHEET QQ==\nSHEET QQ=="),
+        ):
+
+            def bad(words, payload=b"", name="none", seconds=120, answer=answer):
+                return answer if "node" in words else (0, "")
+
+            with (
+                self.subTest(answer),
+                patch.object(docker, "_run", bad),
+            ):
+                shot, log = docker.picture("1234")
+                self.assertEqual(shot, b"")
+                self.assertTrue(log)
+                self.assertNotIn("QQ==", log)
 
     def test_pull_request_warns_about_weaker_tests(self):
         less = [(0, "\u2139 pass 2\n\u2139 fail 0\n\u2139 skipped 3\n")]
@@ -1225,13 +1411,17 @@ class ProjectTests(unittest.TestCase):
             with self.subTest(change):
                 self.assertIn(reason, project.objection(good | change, folder))
 
-        def look(*answers):
+        start = '"docker-entrypoint.sh sleep infinity"'
+
+        def look(*answers, listed=f"c1|/copy|{start}\n"):
             """Run the watcher once per answer of `docker inspect`."""
             seen, left, stop = {}, list(answers), SimpleNamespace()
-            stop.is_set, stop.wait = lambda: not left, lambda _: None
+            rounds = iter(range(20))  # A wrong exception must fail, not hang.
+            stop.is_set = lambda: not left or next(rounds, None) is None
+            stop.wait = lambda _: None
 
             def quiet(words):
-                return left.pop(0) if "inspect" in words else "c1\n"
+                return left.pop(0) if "inspect" in words else listed
 
             with patch.object(project, "quiet", quiet):
                 project.watch("image", folder, seen, stop)
@@ -1240,6 +1430,30 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(look(json.dumps([good])), {"c1": ""})
         self.assertEqual(look(None, json.dumps([good])), {"c1": ""})
         self.assertEqual(look(None, "[]"), {"c1": "it was not checked"})
+        # The empty test container of Hermes is skipped, but proves nothing.
+        test = 't1||"docker-entrypoint.sh sleep 0"\n'
+        stop = SimpleNamespace(is_set=iter([False, True]).__next__, wait=lambda _: None)
+        seen = {}
+        with patch.object(project, "quiet", lambda words: test):
+            project.watch("image", folder, seen, stop)
+        self.assertEqual(seen, {})
+        both = f"{test}c1|/copy|{start}\n"
+        self.assertEqual(look(json.dumps([good]), listed=both), {"c1": ""})
+        # A line that cannot be read ends the watcher, and the run is refused.
+        seen = look(json.dumps([good]), listed=f"c1|/copy|{start}\nodd line\n")
+        self.assertEqual(seen["watcher"], "the watcher failed: ValueError")
+        # Everything else with a network is still refused.
+        bad = json.dumps([good | {"HostConfig": host | {"NetworkMode": "bridge"}}])
+        for line in (
+            't1|/copy|"sleep 0"',
+            f"t1||{start}",
+            't1||"sleep 0 1"',
+            't1||"sh -c sleep 0; curl x"',
+            't1||"sh -c curl x; sleep 0"',
+            "t1||",
+        ):
+            with self.subTest(line):
+                self.assertEqual(look(bad, listed=line), {"t1": "it has a network"})
 
     def test_containers_must_really_be_gone(self):
         for answers, seconds, wanted in (
