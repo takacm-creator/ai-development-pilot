@@ -129,11 +129,20 @@ def parse(reply):
     return None
 
 
-def once(model, prompt, purse, label):
+def looked(usage):
+    """Tell whether the model itself saw the picture, not a helper that describes it."""
+    report = json.loads(usage.read_text(encoding="utf-8"))
+    helpers = (report.get("auxiliary") or {}).get("by_task") or {}
+    calls = report.get("api_calls")
+    return type(calls) is int and calls > 1 and "vision" not in helpers
+
+
+def once(model, prompt, purse, label, picture=None):
     ticket = purse.reserve(label, RESERVE)
     with TemporaryDirectory() as empty:
         usage = Path(empty) / "usage.json"
-        options = ["--provider", "openrouter", "-m", model, "-t", "todo"]
+        tools = "vision" if picture else "todo"
+        options = ["--provider", "openrouter", "-m", model, "-t", tools]
         options += ["--ignore-rules", "--usage-file", str(usage)]
         try:
             result = subprocess.run(
@@ -152,22 +161,28 @@ def once(model, prompt, purse, label):
             purse.settle(ticket, 0)
             raise NotStarted(f"Hermes did not start: {error}", 0) from error
         cost, usable = charge(usage, model)
+        blind = picture and not looked(usage)
     purse.settle(ticket, cost)
     if not usable or result.returncode:
         raise ModelError("the call did not complete as requested", cost)
+    if blind:
+        return None, cost  # A verdict without a look at the picture is worth nothing.
     return parse(result.stdout.decode(errors="replace")), cost
 
 
-def ask(model, prompt, purse, label):
-    """Return one JSON object. Every attempt is charged to the purse."""
+def ask(model, prompt, purse, label, picture=None):
+    """Return one JSON object. Every attempt is charged to the purse.
+
+    With a picture, the prompt must tell the model to open it with vision_analyze.
+    """
     began, total = time.monotonic(), 0
     for _ in range(ATTEMPTS):
         try:
-            data, cost = once(model, prompt, purse, label)
+            data, cost = once(model, prompt, purse, label, picture)
         except ModelError as error:
             error.cost = None if error.cost is None else total + error.cost
             raise
         total += cost
         if data is not None:
             return Reply(data, total, time.monotonic() - began)
-    raise ModelError("the reply was not a JSON object", total)
+    raise ModelError("the reply was not usable", total)

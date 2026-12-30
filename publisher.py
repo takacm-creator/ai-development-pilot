@@ -52,6 +52,10 @@ STOPS = {
         "The AI code reviewer suspects a mistake but could not prove it with a test.",
         RETRY,
     ),
+    "look": (
+        "An AI model believes that it saw a mistake on the finished page.",
+        RETRY,
+    ),
     "table": (
         "The table of expected results cannot be used.",
         (
@@ -125,7 +129,7 @@ PROJECTS = (
     Project("", f"{LOGIN}/ai-development-pilot", 1501959851),
     Project("webapp", f"{LOGIN}/ai-webapp-pilot", 1516811406, True, preview=8090),
 )
-CHANGE_GATES = ["build", "tests", "browser", "qa", "review"]
+CHANGE_GATES = ["build", "tests", "browser", "look", "qa", "review"]
 COUNTED = {"tests", "browser", "qa", "tests_before", "browser_before", "skipped"}
 SNAPSHOT = 20_000_000  # Bytes of one project, unpacked.
 # No issue can open these for an AI: they decide what is installed, run and checked.
@@ -674,6 +678,10 @@ def verify_change(job, result):
         and all(counts[name] for name in COUNTED - {"skipped"}),
         "the number of tests is missing",
     )
+    seen = result.get("look")
+    usable = isinstance(seen, list) and len(seen) <= 3
+    usable = usable and all(plain(note, 300) for note in seen)
+    require(usable, "the remarks about the look are not usable")
     shown = result.get("preview", False)
     usable = type(shown) is bool and (not shown or job.get("preview"))
     require(usable, "the preview is not usable")
@@ -871,6 +879,11 @@ def describe_change(job, result):
         doubts = "Remarks from the AI review, not proved by a test:\n" + "\n".join(
             f"- `{note}`" for note in result["notes"]
         )
+    seen = "nothing broken found"
+    if result["look"]:
+        seen = "no reason to stop, but see the remarks below"
+        doubts += "\n\nRemarks from the AI model that looked at the page:\n"
+        doubts += "\n".join(f"- `{note}`" for note in result["look"])
     counts = result["counts"]
     if any(counts[kind] < counts[f"{kind}_before"] for kind in ("tests", "browser")):
         warning += "\n\n**Fewer tests passed than before this change.**"
@@ -917,6 +930,7 @@ The page shows exactly the files of this pull request. It disappears after the m
 | The website builds as a Docker image | passed |
 | Tests of the project | {counts["tests"]} passed (before: {counts["tests_before"]}) |
 | Tests in a real browser, on the finished image | {counts["browser"]} passed (before: {counts["browser_before"]}) |
+| Look of the start page on desktop and phone, by an AI model | {seen} |
 | Extra tests by a second AI model | {counts["qa"]} passed |
 | Code review by a third AI model | no reason to stop |
 
@@ -924,7 +938,7 @@ The page shows exactly the files of this pull request. It disappears after the m
 
 {doubts}
 
-Tests and an AI review can both miss a mistake. Nobody has looked at the page yet.
+Tests and AI checks can miss a mistake. The AI saw only the start page as it first appears, and it does not judge taste. No human has looked at the page yet.
 
 ## Your decision
 
@@ -944,7 +958,7 @@ def explain(job, result):
     require(isinstance(why, str) and why in STOPS, "unknown reason")
     require(note == "" or plain(note, 300), "the remark is not usable")
     cause, advice = STOPS[why]
-    label = "Its remark" if why == "doubt" else "Detail"
+    label = "Its remark" if why in ("doubt", "look") else "Detail"
     remark = f"\n\n{label}: `{note}`" if note else ""
     return f"""**The AI team stopped working on this issue, so there is no pull request.**
 
