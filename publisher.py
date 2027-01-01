@@ -52,6 +52,32 @@ STOPS = {
         "The AI code reviewer suspects a mistake but could not prove it with a test.",
         RETRY,
     ),
+    "secret": (
+        (
+            "The project or this issue contains what looks like a password or key. The"
+            " job stopped before it sent anything to an AI model."
+        ),
+        (
+            "If it is a real one, change that password first, because it stays in the"
+            " history of the repository and in the earlier versions of this issue."
+            " Then remove it from the place named above. If it is only an example,"
+            " write `example-password` instead. A place in a file can also be accepted: write"
+            " the file name, a space and the word in brackets as one line into a file"
+            " `.passwords-accepted` in the main folder. Finally change the text of this"
+            " issue, which starts a new paid job, normally at most US$0.40."
+        ),
+    ),
+    "package": (
+        (
+            "The project uses a package that is dangerous. Nothing was installed, and no"
+            " AI model was asked."
+        ),
+        (
+            "Update or replace the package first. The AI team cannot do that, because the"
+            " package lists are protected. Then change the text of this issue, which"
+            " starts a new paid job, normally at most US$0.40."
+        ),
+    ),
     "look": (
         "An AI model believes that it saw a mistake on the finished page.",
         RETRY,
@@ -129,7 +155,7 @@ PROJECTS = (
     Project("", f"{LOGIN}/ai-development-pilot", 1501959851),
     Project("webapp", f"{LOGIN}/ai-webapp-pilot", 1516811406, True, preview=8090),
 )
-CHANGE_GATES = ["build", "tests", "browser", "look", "qa", "review"]
+CHANGE_GATES = ["safety", "build", "tests", "browser", "look", "qa", "review"]
 COUNTED = {"tests", "browser", "qa", "tests_before", "browser_before", "skipped"}
 SNAPSHOT = 20_000_000  # Bytes of one project, unpacked.
 # No issue can open these for an AI: they decide what is installed, run and checked.
@@ -137,7 +163,8 @@ GUARDED = re.compile(
     r"(^|/)(\.[^/]*|node_modules|agents\.md|claude\.md"
     r"|[^/]*(docker|container)file[^/]*|(docker-)?compose([.-][^/]*)?\.ya?ml"
     r"|package\.(json5?|ya?ml)|npm-shrinkwrap\.json|[^/]*[.-]lock\.(json|ya?ml)"
-    r"|[^/]*\.lockb?|biome\.jsonc?"
+    r"|[^/]*\.lockb?|biome\.jsonc?|osv-scanner\.toml|requirements[^/]*\.txt"
+    r"|go\.(mod|sum)|(pyproject|cargo)\.toml|pipfile|gemfile|composer\.json"
     r"|[^/]*\.(config|workspace)\.[^/]*|[^/]*\.conf|tsconfig[^/]*)(/|$)",
     re.IGNORECASE,
 )
@@ -682,10 +709,37 @@ def verify_change(job, result):
     usable = isinstance(seen, list) and len(seen) <= 3
     usable = usable and all(plain(note, 300) for note in seen)
     require(usable, "the remarks about the look are not usable")
+    require("packages" in result, "the report about the packages is missing")
+    weak = result["packages"]
+    require(weak is None or weaknesses(weak), "the report about packages is not usable")
     shown = result.get("preview", False)
     usable = type(shown) is bool and (not shown or job.get("preview"))
     require(usable, "the preview is not usable")
     return changes
+
+
+RATED = r"[0-8]\.\d of 10|rated (high|moderate|low)|not rated yet"
+
+
+def weaknesses(report):
+    """Known weaknesses that did not stop the job: how many, and the worst five."""
+    if not isinstance(report, dict) or set(report) != {"count", "worst"}:
+        return False
+    count, worst = report["count"], report["worst"]
+    return (
+        type(count) is int
+        and 0 <= count < 10_000
+        and isinstance(worst, list)
+        and len(worst) == min(count, 5)
+        and all(
+            isinstance(row, list)
+            and len(row) == 2
+            and plain(row[0], 100)
+            and isinstance(row[1], str)
+            and re.fullmatch(RATED, row[1])
+            for row in worst
+        )
+    )
 
 
 def verify(job, result):
@@ -884,6 +938,21 @@ def describe_change(job, result):
         seen = "no reason to stop, but see the remarks below"
         doubts += "\n\nRemarks from the AI model that looked at the page:\n"
         doubts += "\n".join(f"- `{note}`" for note in result["look"])
+    weak, packages = result["packages"], "not checked, no usable package list found"
+    if weak:
+        packages = "none found"
+    if weak and weak["count"]:
+        packages = (
+            f"no critical one known, {weak['count']} packages with others, see below"
+        )
+        doubts += "\n\nInstalled packages with known weaknesses, the worst first. They"
+        doubts += " were there before this change:\n"
+        doubts += "\n".join(f"- `{name}` ({rated})" for name, rated in weak["worst"])
+    if weak and "osv-scanner.toml" in job["files"]:
+        packages += ", without those you accepted in `osv-scanner.toml`"
+    secrets = "none found"
+    if ".passwords-accepted" in job["files"]:
+        secrets = "no others than those you accepted in `.passwords-accepted`"
     counts = result["counts"]
     if any(counts[kind] < counts[f"{kind}_before"] for kind in ("tests", "browser")):
         warning += "\n\n**Fewer tests passed than before this change.**"
@@ -927,6 +996,8 @@ The page shows exactly the files of this pull request. It disappears after the m
 
 | Check | Result |
 |---|---|
+| Search for passwords and keys in the files | {secrets} |
+| Known weaknesses of the installed packages | {packages} |
 | The website builds as a Docker image | passed |
 | Tests of the project | {counts["tests"]} passed (before: {counts["tests_before"]}) |
 | Tests in a real browser, on the finished image | {counts["browser"]} passed (before: {counts["browser_before"]}) |

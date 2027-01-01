@@ -28,6 +28,7 @@ from pathlib import Path
 
 import live
 import publisher
+import safety
 from live import clean
 from models import HERMES, RESERVE, ModelError, NotStarted, OverBudget, ask, charge
 from publisher import CHANGE_GATES, Refused, allowed, git_hash, inside, require, sha256
@@ -140,6 +141,12 @@ DISAGREE = "The developer kept the code although an extra test of the second AI 
 UNSEEN = "The finished page could not be photographed."
 # What the owner reads when the developer keeps a version that failed for this reason.
 KEPT = {EXTRA: DISAGREE, UNSEEN: UNSEEN}
+LEAK = """This looks like a password or key: {places}. Remove it. Read such a value from
+the environment. An example or a test can use the value "example-password".
+"""
+FOREIGN = """These files load code from another server: {places}. Nobody checks that code.
+Use the installed packages or write the code yourself.
+"""
 # The start page on a desktop and on a phone, side by side in one picture. It is at most
 # 1568 pixels wide, because Hermes makes larger ones smaller.
 SHOTS = r"""
@@ -385,6 +392,12 @@ class Docker:
             if code:
                 return code, log
         return 0, ""
+
+    def passwords(self, folder):
+        return safety.passwords(folder, f"{self.name}-run")
+
+    def packages(self, folder):
+        return safety.packages(folder, f"{self.name}-run")
 
     def workshop(self):
         """The agent's image: the packages of the project, but no second copy of it."""
@@ -795,6 +808,7 @@ class Job:
         self.deadline = time.time() + SECONDS
         self.before, self.counts, self.notes = {}, {}, []
         self.seen = []  # Remarks about the look of a page that passed.
+        self.weak = None  # What is known about the packages of the project.
         self.extra = {}  # The tester's files, kept for the next round.
         mark = uuid.uuid4().hex[:8]  # The developer cannot guess these names.
         self.names = {
@@ -834,6 +848,7 @@ class Job:
         return self.pay(role, call, 2 * RESERVE)
 
     def run(self):
+        self.protect()
         base = self.directory / "base"
         lay_out(base, self.files)
         # The network is needed for packages only here, before any AI wrote a file.
@@ -882,6 +897,76 @@ class Job:
                 raise Stop(why, clean(note))
             self.corrections += 1
 
+    def leaks(self, files):
+        """Search files for passwords, each time in a folder of its own."""
+        folder = self.directory / f"search-{uuid.uuid4().hex}"
+        return safety.leaks(files, folder, self.docker.passwords)
+
+    def protect(self):
+        """Stop before any AI reads a password and before a bad package is installed."""
+        # The text of a job starts with the title and an empty line.
+        places = [
+            f"line {line - 2} of this issue ({rule})"
+            if line > 2
+            else f"the title of this issue ({rule})"
+            for _, line, rule, _ in self.leaks({"issue": self.job["spec"].encode()})
+        ]
+        accepted = safety.accepted(self.files)
+        places += [
+            f"{path} line {line} ({rule})"
+            for path, line, rule, _ in self.leaks(self.before_change())
+            if (path, rule) not in accepted
+        ]
+        if places:
+            raise Stop("secret", clean("; ".join(places[:3])), "\n".join(places))
+        lists, listed = safety.lists(self.files), self.directory / "lists"
+        if not lists:
+            return
+        lay_out(listed, lists)
+        found = self.docker.packages(listed)
+        self.say(f"packages: {json.dumps(found)[:3000]}")
+        if found is None:
+            return
+        if found and found[0][1] >= safety.CRITICAL:
+            name, points, _ = found[0]
+            bad = "is known as malicious"
+            if points < safety.MALICIOUS:
+                bad = "has a critical weakness"
+            raise Stop("package", clean(f"{name} {bad}"))
+        worst = [[clean(name)[:100], rated] for name, _, rated in found[:5]]
+        self.weak = {"count": len(found), "worst": worst}
+
+    def before_change(self):
+        return {path: data for path, (_, data) in self.files.items()}
+
+    def safe(self, changes):
+        """Search the change before it is built or shown to another model.
+
+        What the approved project already contains is not the developer's fault.
+        """
+        written = {p: s for p, s in changes.items() if s is not None}
+        old = [safety.readable(data) for data in self.before_change().values()]
+        old = [text for text in old if text is not None]
+        lines, accepted = [*map(safety.plain, old)], safety.accepted(self.files)
+        places = [
+            f"{path} line {line}"
+            for path, line, rule, block in self.leaks(
+                {path: source.encode() for path, source in written.items()}
+            )
+            if (path, rule) not in accepted and not safety.known(block, lines)
+        ]
+        if places:
+            note = "The change contains what looks like a password or key."
+            return note, LEAK.format(places="; ".join(places[:20]))
+        there = set().union(*map(safety.loaded, old))
+        for path, source in written.items():
+            new = sorted(safety.loaded(source) - there)
+            places += [f"{path}: {address}" for address in new]
+        if places:
+            note = "The change loads code from another server."
+            return note, FOREIGN.format(places="; ".join(places[:20]))
+        return "", ""
+
     def changes(self, copy):
         changes = collect(self.job, copy, self.files)
         for name in self.names.values():
@@ -909,6 +994,9 @@ class Job:
 
     def judge(self, files, changes):
         """Return why, a short note and a report. An empty report means all is well."""
+        note, report = self.safe(changes)
+        if note:
+            return "corrections", note, report
         code, log = self.build(files)
         if code:
             return "corrections", "The website does not build.", tail(log) or "no log"
@@ -1045,6 +1133,7 @@ class Job:
             "counts": self.counts,
             "notes": self.notes,
             "look": self.seen,
+            "packages": self.weak,
             "preview": False,
         }
 
@@ -1069,7 +1158,8 @@ def load(path):
 
 def tidy(directory):
     """Delete the copies of the project. The log and the costs stay."""
-    copies = [directory / "base", directory / "copy", *directory.glob("build-*")]
+    copies = [directory / name for name in ("base", "copy", "lists")]
+    copies += [*directory.glob("build-*"), *directory.glob("search-*")]
     for folder in copies:
         try:
             shutil.rmtree(folder, ignore_errors=True)
