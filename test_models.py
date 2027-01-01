@@ -30,6 +30,16 @@ print(step.get("text", '{"ok": true}'))
 sys.exit(step.get("exit", 0))
 """
 
+# What Hermes reports when the provider refuses the first call of a question.
+BUSY = {
+    "completed": False,
+    "failed": True,
+    "failure": "HTTP 429: Provider returned error",
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "total_including_auxiliary": {"estimated_cost_usd": None},
+}
+
 
 class AskTests(unittest.TestCase):
     def setUp(self):
@@ -119,6 +129,36 @@ class AskTests(unittest.TestCase):
             1,
         ):
             self.fails(1235, count * 1235, step)
+
+    def test_busy_provider_is_asked_again_later_and_costs_nothing(self):
+        busy = {"report": BUSY, "exit": 2}
+        with patch.object(models.time, "sleep") as sleep:
+            reply = self.ask(busy, busy, {})
+        self.assertEqual((reply.data, reply.cost), ({"ok": True}, 1235))
+        self.assertEqual(self.purse.spent(), 1235)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [30, 60])
+
+    def test_provider_that_stays_busy_ends_the_question_for_free(self):
+        with patch.object(models.time, "sleep"):
+            self.fails(0, 0, {"report": BUSY, "exit": 2})
+        calls = (self.dir / "calls").read_text().splitlines()
+        self.assertEqual(len(calls), len(models.WAITS) + 1)
+
+    def test_only_a_proven_refusal_is_free(self):
+        doubtful = (
+            {"input_tokens": 4499},
+            {"output_tokens": 7},
+            {"input_tokens": None},
+            {"failure": "HTTP 500: Provider returned error"},
+            {"failure": None},
+            {"failed": False},
+        )
+        self.purse = models.Purse(self.dir / "large", 9 * models.RESERVE)
+        with patch.object(models.time, "sleep") as sleep:
+            for count, change in enumerate(doubtful, 1):
+                with self.subTest(change):
+                    self.fails(None, count * models.RESERVE, {"report": BUSY | change})
+        sleep.assert_not_called()
 
     def test_timeout_keeps_the_reservation(self):
         with patch.object(models, "SECONDS", 1):

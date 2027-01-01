@@ -2,6 +2,7 @@
 
 import json
 import math
+import re
 import sqlite3
 import subprocess
 import time
@@ -15,6 +16,8 @@ HERMES = ["hermes"]
 SECONDS = 480
 RESERVE = 100_000  # Micro-USD per call. Covers SECONDS of output at flash prices.
 ATTEMPTS = 2  # One retry, only when the reply is not a JSON object.
+WAITS = (30, 60, 120)  # Seconds before each new try at a busy provider.
+REFUSED = re.compile(r"\bHTTP 429\b")  # Too many requests.
 
 
 class ModelError(RuntimeError):
@@ -31,6 +34,10 @@ class NotStarted(ModelError):
 
 class OverBudget(NotStarted):
     """The shared ceiling refused the call."""
+
+
+class Busy(NotStarted):
+    """The provider refused the first call for now. Waiting helps."""
 
 
 @dataclass(frozen=True)
@@ -101,6 +108,33 @@ def charge(usage, model):
     return math.ceil(dollars * 1_000_000), done and same
 
 
+def refused(usage):
+    """Tell if the provider refused the very first call, so that nothing was spent.
+
+    A refusal after a first answer is different: that answer has an unknown cost.
+    """
+    try:
+        report = json.loads(usage.read_text(encoding="utf-8"))
+        used = [report["input_tokens"], report["output_tokens"]]
+        return (
+            report["failed"] is True
+            and all(type(count) is int and count == 0 for count in used)
+            and bool(REFUSED.search(report["failure"]))
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def patient(call):
+    """Repeat a call while the provider is busy, but not for ever."""
+    for seconds in WAITS:
+        try:
+            return call()
+        except Busy:
+            time.sleep(seconds)
+    return call()
+
+
 def storable(value):
     """Reject what cannot be saved, sent in a later prompt or written to a file."""
     if isinstance(value, str):
@@ -160,6 +194,9 @@ def once(model, prompt, purse, label, picture=None):
         except (OSError, ValueError) as error:
             purse.settle(ticket, 0)
             raise NotStarted(f"Hermes did not start: {error}", 0) from error
+        if refused(usage):
+            purse.settle(ticket, 0)
+            raise Busy("the provider refused the call: too many requests", 0)
         cost, usable = charge(usage, model)
         blind = picture and not looked(usage)
     purse.settle(ticket, cost)
@@ -178,7 +215,7 @@ def ask(model, prompt, purse, label, picture=None):
     began, total = time.monotonic(), 0
     for _ in range(ATTEMPTS):
         try:
-            data, cost = once(model, prompt, purse, label, picture)
+            data, cost = patient(lambda: once(model, prompt, purse, label, picture))
         except ModelError as error:
             error.cost = None if error.cost is None else total + error.cost
             raise

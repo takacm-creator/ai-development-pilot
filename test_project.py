@@ -9,6 +9,7 @@ import http.server
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -25,7 +26,7 @@ import project
 import publisher
 import safety
 import worker
-from models import ModelError, Purse, Reply
+from models import Busy, ModelError, Purse, Reply
 from publisher import OWNER, Refused
 from sandbox import RunnerError
 from test_publisher import FakeGitHub
@@ -113,6 +114,9 @@ class FakeDocker:
     def __init__(self, **outcomes):
         self.outcomes = {"build": [(0, "")], "unit": [], "browser": []} | outcomes
         self.built, self.closed, self.extra = [], 0, False
+        self.pages, self.long, self.marks = [], set(), []
+        # The approved pages: their addresses, codes, and what fails.
+        self.old, self.old_pages, self.old_marks, self.lost = False, [], [], set()
         self.shown, self.stopped = [], 0
         self.places, self.weak, self.searched = [], [], []
         self.first = {"unit": NODE.format(4), "browser": PLAY.format(4)}
@@ -131,6 +135,7 @@ class FakeDocker:
     def build(self, folder, parts=project.PARTS):
         names = {p.relative_to(folder).as_posix() for p in folder.rglob("*.*")}
         self.built.append(names)
+        self.old = folder.name == "base"
         self.extra = any("/extra-" in name for name in names)
         return self._next("build", (0, ""))
 
@@ -162,9 +167,19 @@ class FakeDocker:
     def workshop(self):
         return "workshop"
 
-    def picture(self, mark):
-        self.mark = mark
-        return b"picture", ""
+    def picture(self, marks, page):
+        if not self.old:
+            return self.shoot(marks, page)
+        self.old_pages.append(page)
+        if page in self.lost:
+            return [], "FAILED"
+        self.old_marks.append(list(marks)[: 2 if page in self.long else 1])
+        return [b"before"] * len(self.old_marks[-1]), ""
+
+    def shoot(self, marks, page):
+        self.pages.append(page)
+        self.marks = list(marks)[: 2 if page in self.long else 1]
+        return [b"picture"] * len(self.marks), ""
 
     def hand_over(self, folder):
         assert folder.is_dir()
@@ -238,8 +253,18 @@ class ProjectTests(unittest.TestCase):
                 self.assertEqual(picture.read_bytes(), b"picture")
                 self.look_prompts.append(prompt)
                 look = self.looks.pop(0) if self.looks else PASS
-                self.assertNotIn(self.docker.mark, prompt.replace(str(picture), ""))
-                return Reply({"code": self.docker.mark} | look, 100, 1.0)
+                mark = self.docker.marks[0]
+                self.assertNotIn(mark, prompt.replace(str(picture), ""))
+                if "code" not in look:
+                    self.docker.marks.pop(0)
+                usual = {"code": mark}
+                found = re.search(r"\S+before-(\d)-(\d)\.jpg", prompt)
+                if found:
+                    self.assertEqual(Path(found[0]).read_bytes(), b"before")
+                    usual["before"] = self.docker.old_marks[int(found[1]) - 1][
+                        int(found[2]) - 1
+                    ]
+                return Reply(usual | look, 100, 1.0)
             self.prompts.append(prompt)
             reply = waiting.pop(0)
             if isinstance(reply, Exception):
@@ -333,7 +358,8 @@ class ProjectTests(unittest.TestCase):
         # Only the log and the result stay on the server.
         (folder,) = self.dirs["state"].iterdir()
         kept = sorted(p.name for p in folder.iterdir())
-        names = ["closed", "log.txt", "look.jpg", "result.json", "started"]
+        names = ["before-1-1.jpg", "closed", "log.txt", "look-0-1.jpg"]
+        names += ["result.json", "started"]
         self.assertEqual(kept, names)
 
     def lock(self):
@@ -581,28 +607,28 @@ class ProjectTests(unittest.TestCase):
                 self.assertIn(publisher.STOPS["unusable"][0], self.stopped())
 
     def test_missing_picture_is_a_technical_fault(self):
-        def fails(mark):
+        def fails(marks, page):
             raise project.RunnerError("no Docker")
 
-        self.docker.picture = fails
+        self.docker.shoot = fails
         self.intake()
         self.assertFalse(self.work(NEW, replies=[]))
         self.assertIn(publisher.STOPS["fault"][0], self.stopped())
 
     def test_page_without_a_picture_goes_back_to_the_developer(self):
-        answers = [(b"", "FAILED page.goto: Timeout")] * 2 + [(b"picture", "")]
+        answers = [([], "FAILED page.goto: Timeout")] * 2 + [([b"picture"], "")]
 
-        def picture(mark):
-            self.docker.mark = mark
+        def picture(marks, page):
+            self.docker.marks = [marks[0]]
             return answers.pop(0)
 
-        self.docker.picture = picture
+        self.docker.shoot = picture
         self.intake()
         self.assertTrue(self.work(NEW, {"src/lib/shop.ts": "export const a = 3;\n"}))
         self.assertIn("could not be photographed.\nFAILED page.goto", self.prompts[1])
 
     def test_owner_reads_that_the_picture_was_missing(self):
-        self.docker.picture = lambda mark: (b"", "FAILED")
+        self.docker.shoot = lambda marks, page: ([], "FAILED")
         self.intake()
         self.assertFalse(self.work(NEW, {}, replies=[]))
         body = self.stopped()
@@ -622,13 +648,13 @@ class ProjectTests(unittest.TestCase):
                 self.assertEqual(self.github.pulls, [])
 
     def test_one_failed_photograph_is_repeated(self):
-        answers = [(b"", "FAILED"), (b"picture", "")]
+        answers = [([], "FAILED"), ([b"picture"], "")]
 
-        def picture(mark):
-            self.docker.mark = mark
+        def picture(marks, page):
+            self.docker.marks = [marks[0]]
             return answers.pop(0)
 
-        self.docker.picture = picture
+        self.docker.shoot = picture
         self.intake()
         self.assertTrue(self.work(NEW))
         self.assertEqual(answers, [])
@@ -647,14 +673,13 @@ class ProjectTests(unittest.TestCase):
                     self.assertIn(publisher.STOPS["unusable"][0], self.stopped())
 
     def test_words_around_the_code_do_not_matter(self):
-        self.docker.mark = ""
-        real = self.docker.picture
+        real = self.docker.shoot
 
-        def picture(mark):
-            self.looks = [PASS | {"code": f"Check code {mark}"}]
-            return real(mark)
+        def picture(marks, page):
+            self.looks = [PASS | {"code": f"Check code {marks[0]}"}]
+            return real(marks, page)
 
-        self.docker.picture = picture
+        self.docker.shoot = picture
         self.intake()
         self.assertTrue(self.work(NEW))
         self.assertEqual(len(self.look_prompts), 1)
@@ -682,7 +707,7 @@ class ProjectTests(unittest.TestCase):
         self.assertTrue(self.work(NEW))
         (prompt,) = self.look_prompts
         self.assertIn("Blue.\n\n(code)\n\nMay change", prompt)
-        self.assertIn("look.jpg", prompt)
+        self.assertIn("look-0-1.jpg", prompt)
         self.assertNotIn("h1 {", prompt)
 
     def test_picture_comes_from_the_finished_website(self):
@@ -697,18 +722,20 @@ class ProjectTests(unittest.TestCase):
         with patch.object(project, "ready"):
             docker = project.Docker("pilot-5-a")
         with patch.object(docker, "_run", run):
-            self.assertEqual(docker.picture("1234"), (b"jpeg", ""))
+            shots = docker.picture(["1234", "5678"], "/order/")
+            self.assertEqual(shots, ([b"jpeg"], ""))
             (shot,) = [words for words in calls if "node" in words]
             self.assertIn("pilot-5-a-browser", shot)
             self.assertIn("BASE_URL=http://pilot-5-a-site:8080", shot)
-            self.assertIn("CODE=1234", shot)
+            self.assertIn("CODES=1234,5678", shot)
+            self.assertIn("PAGE=/order/", shot)
             self.assertIn(["network", "create", "--internal", "pilot-5-a-net"], calls)
             self.assertEqual(calls[-1], ["network", "rm", "pilot-5-a-net"])
         for answer in (
             (1, "FAILED"),
             (1, "SHEET QQ=="),
             (0, "no line"),
-            (0, "SHEET QQ==\nSHEET QQ=="),
+            (0, "SHEET QQ==\nSHEET QQ==\nSHEET QQ=="),
         ):
 
             def bad(words, payload=b"", name="none", seconds=120, answer=answer):
@@ -718,10 +745,244 @@ class ProjectTests(unittest.TestCase):
                 self.subTest(answer),
                 patch.object(docker, "_run", bad),
             ):
-                shot, log = docker.picture("1234")
-                self.assertEqual(shot, b"")
+                shots, log = docker.picture(["1234", "5678"], "/")
+                self.assertEqual(shots, [])
                 self.assertTrue(log)
                 self.assertNotIn("QQ==", log)
+
+    def test_developer_waits_for_a_busy_provider(self):
+        self.intake()
+        with patch("models.time.sleep") as sleep:
+            self.assertTrue(self.work(Busy("busy", 0), NEW))
+        self.assertEqual(sleep.call_count, 1)
+        # Both times the same order, and no round of corrections is used up.
+        self.assertEqual(self.prompts[0], self.prompts[1])
+        self.assertNotIn("This is a correction", self.prompts[1])
+
+    def test_agent_that_was_refused_costs_nothing(self):
+        refusal = {"failed": True, "failure": "HTTP 429: Provider returned error"}
+        folder = self.root / "job/copy"
+        folder.mkdir(parents=True)
+        (self.root / ".hermes/profiles" / project.PROFILE).mkdir(parents=True)
+
+        def run(words, **options):
+            if "--usage-file" in words:
+                report = refusal | {"input_tokens": tokens, "output_tokens": 0}
+                target = Path(words[words.index("--usage-file") + 1])
+                target.write_text(json.dumps(report), encoding="utf-8")
+            return SimpleNamespace(returncode=2, stdout=b"")
+
+        for tokens, error, spent in (
+            (0, Busy, 0),
+            (4499, ModelError, project.AGENT_RESERVE),
+        ):
+            with (
+                self.subTest(tokens),
+                patch.object(project.Path, "home", return_value=self.root),
+                patch.object(project.os, "getuid", return_value=1, create=True),
+                patch.object(project.subprocess, "run", run),
+                patch.object(project, "emptied", return_value=True),
+                patch.object(project, "watch"),
+                self.assertRaises(ModelError) as caught,
+            ):
+                project.agent("x", folder, "image", self.purse, "5:developer")
+            self.assertIs(type(caught.exception), error)
+            self.assertEqual(self.purse.spent(), spent)
+
+    def test_provider_that_stays_busy_stops_the_job_for_free(self):
+        self.intake()
+        with patch("models.time.sleep"):
+            self.assertFalse(self.work(*[Busy("busy", 0)] * 4, replies=[]))
+        self.assertIn(publisher.STOPS["fault"][0], self.stopped())
+        self.assertEqual(self.purse.spent(), 0)
+
+    def test_model_compares_with_the_page_before_the_change(self):
+        self.intake()
+        self.assertTrue(self.work(NEW))
+        self.assertEqual(self.docker.old_pages, ["/"])
+        (text,) = (" ".join(text.split()) for text in self.look_prompts)
+        self.assertIn("before-1-1.jpg the same way", text)
+        self.assertIn("the same page in the same way before the change", text)
+
+    def test_new_page_has_no_picture_from_before(self):
+        self.intake()
+        page = {"src/pages/order.astro": "<h1>Order</h1>\n"}
+        self.assertTrue(self.work(NEW | page))
+        self.assertEqual(self.docker.old_pages, ["/"])
+        self.assertNotIn("before-", self.look_prompts[1])
+        self.assertNotIn("before the change", self.look_prompts[1])
+
+    def test_changed_page_is_photographed_before_the_change_once(self):
+        name = "src/pages/order.astro"
+        files = self.github.files
+        files[name] = ("100644", b"<h1>Order</h1>\n")
+        self.github.packed = packed(files)
+        self.github.commits[BASE]["tree"]["sha"] = project.tree_hash(files)
+        self.looks = [PASS, {"verdict": "block", "notes": ["Too dark."]}]
+        self.intake()
+        self.assertTrue(self.work({name: "<h1>A</h1>\n"}, {name: "<h1>B</h1>\n"}))
+        self.assertEqual(self.docker.old_pages, ["/", "/order/"])
+        self.assertEqual(self.docker.pages, ["/", "/order/"] * 2)
+        self.assertIn("before-2-1.jpg", self.look_prompts[1])
+        self.assertIn("before-2-1.jpg", self.look_prompts[3])
+
+    def test_beginning_and_end_are_compared_with_their_own_pictures(self):
+        self.docker.long = {"/"}
+        self.intake()
+        self.assertTrue(self.work(NEW))
+        first, end = self.look_prompts
+        self.assertIn("before-1-1.jpg", first)
+        self.assertIn("before-1-2.jpg", end)
+
+    def test_page_that_became_longer_is_compared_with_the_only_picture(self):
+        real = self.docker.shoot
+
+        def shoot(marks, page):
+            self.docker.long = {"/"}
+            return real(marks, page)
+
+        self.docker.shoot = shoot
+        self.intake()
+        self.assertTrue(self.work(NEW))
+        self.assertEqual(len(self.look_prompts), 2)
+        self.assertIn("before-1-1.jpg", self.look_prompts[1])
+
+    def test_lost_picture_from_before_does_not_stop_the_job(self):
+        self.docker.lost = {"/"}
+        self.intake()
+        self.assertTrue(self.work(NEW))
+        self.assertEqual(self.docker.old_pages, ["/", "/"])
+        self.assertNotIn("before the change", self.look_prompts[0])
+        (log,) = self.dirs["state"].glob("*/log.txt")
+        self.assertIn("no picture of / before", log.read_text(encoding="utf-8"))
+
+    def test_model_must_read_the_code_of_the_earlier_picture(self):
+        wrong = PASS | {"before": "12"}
+        for looks, done in (([wrong, PASS], True), ([wrong, wrong], False)):
+            with self.subTest(done):
+                self.setUp()
+                self.looks = [dict(look) for look in looks]
+                self.docker.long = {"/"}  # So that a second code is there.
+                self.docker.shoot = lambda marks, page: (
+                    setattr(self.docker, "marks", [marks[0]] * 2),
+                    ([b"picture"], ""),
+                )[1]
+                self.intake()
+                replies = [WRITTEN, PASS] if done else []
+                self.assertEqual(self.work(NEW, replies=replies), done)
+                self.assertEqual(self.looks, [])  # It was asked twice.
+
+    def test_start_page_and_changed_pages_are_looked_at(self):
+        self.intake()
+        page = {"src/pages/order/index.astro": "<h1>Order</h1>\n"}
+        self.assertTrue(self.work(NEW | page))
+        self.assertEqual(self.docker.pages, ["/", "/order/"])
+        self.assertIn("only the page /order/", self.look_prompts[1])
+        self.assertIn("only the page /.", self.look_prompts[0])
+
+    def test_pages_come_from_the_changed_files(self):
+        old = {"src/pages/index.astro": 0, "src/pages/a.astro": 0}
+        for names, expected in (
+            (["src/lib/shop.ts"], []),
+            (["src/pages/index.astro"], []),
+            (["src/pages/order.astro"], ["/order/"]),
+            (["src/pages/shop/order/index.md"], ["/shop/order/"]),
+            (["src/pages/a.astro", "src/pages/b.astro"], ["/b/", "/a/"]),
+            (
+                ["src/pages/b.astro", "src/pages/c.astro", "src/pages/d.astro"],
+                ["/b/", "/c/"],
+            ),
+            (["src/pages/[id].astro", "src/pages/[lang]/x.astro"], []),
+            (["src/pages/404.astro", "src/pages/_part.astro", "src/pages/a.ts"], []),
+            (
+                ["src/pages/a b.astro", "src/pages/../x.astro", "tests/pages/x.astro"],
+                [],
+            ),
+        ):
+            with self.subTest(names):
+                changes = dict.fromkeys(names, "x")
+                self.assertEqual(project.pages(old, changes), ["/", *expected])
+        self.assertEqual(project.pages(old, {"src/pages/a.astro": None}), ["/"])
+
+    def test_end_of_a_long_page_is_looked_at_too(self):
+        self.docker.long = {"/"}
+        self.intake()
+        self.assertTrue(self.work(NEW))
+        first, end = self.look_prompts
+        self.assertIn("as it first appears", first)
+        self.assertIn("scrolled to its end", end)
+        self.assertIn("look-0-1.jpg", first)
+        self.assertIn("look-0-2.jpg", end)
+
+    def test_model_learns_what_a_fixed_bar_does(self):
+        self.docker.long = {"/"}
+        self.intake()
+        self.assertTrue(self.work(NEW))
+        first, end = (" ".join(text.split()) for text in self.look_prompts)
+        self.assertIn("covers what scrolls beneath it. That is normal", first)
+        self.assertNotIn("covers what scrolls beneath it. That is normal", end)
+        self.assertIn("Block if such a bar still covers the last part", end)
+
+    def test_model_learns_that_a_page_cannot_scroll(self):
+        self.intake()
+        self.assertTrue(self.work(NEW))
+        (text,) = (" ".join(text.split()) for text in self.look_prompts)
+        self.assertIn("The page itself cannot scroll", text)
+        self.assertNotIn("because the visitor can scroll", text)
+
+    def test_owner_reads_how_much_of_a_page_was_seen(self):
+        self.intake()
+        self.assertTrue(self.work(NEW))
+        self.assertEqual(self.deliver(), 0, self.said)
+        body = next(d["body"] for p, d in self.github.posts if p == "pulls")
+        self.assertIn("only the beginning and the end of the start page", body)
+        self.assertIn("compared them with the page before the change", body)
+
+    def test_mistake_at_the_end_of_another_page_goes_back(self):
+        self.docker.long = {"/", "/order/"}
+        block = {"verdict": "block", "notes": ["The bar covers the total."]}
+        self.looks = [PASS, PASS, PASS, block]
+        self.intake()
+        page = {"src/pages/order.astro": "<h1>Order</h1>\n"}
+        better = {"src/pages/order.astro": "<h1>Your order</h1>\n"}
+        self.assertTrue(self.work(NEW | page, better))
+        self.assertIn("Page /order/: The bar covers the total.", self.prompts[1])
+        self.assertEqual(len(self.look_prompts), 8)
+
+    def test_pictures_of_every_round_are_kept(self):
+        block = {"verdict": "block", "notes": ["Too dark."]}
+        self.looks = [block]
+        self.intake()
+        self.assertTrue(self.work(NEW, {"src/lib/shop.ts": "export const a = 3;\n"}))
+        found = self.dirs["state"].glob("*/look-*.jpg")
+        self.assertEqual(
+            sorted(p.name for p in found), ["look-0-1.jpg", "look-1-1.jpg"]
+        )
+
+    def test_remarks_of_all_pages_are_at_most_three(self):
+        self.docker.long = {"/"}
+        notes = [{"verdict": "pass", "notes": [f"{n}{m}" for m in "abc"]} for n in "12"]
+        self.looks = notes
+        self.intake()
+        self.assertTrue(self.work(NEW))
+        self.assertEqual(self.deliver(), 0, self.said)
+        body = next(d["body"] for p, d in self.github.posts if p == "pulls")
+        self.assertIn("- `1a`", body)
+        self.assertIn("- `2a`", body)
+        self.assertEqual(len(self.github.pulls), 1)
+
+    def test_every_picture_needs_its_own_code(self):
+        self.docker.long = {"/"}
+        real, seen = self.docker.shoot, []
+
+        def picture(marks, page):
+            seen.extend(marks)
+            return real(marks, page)
+
+        self.docker.shoot = picture
+        self.intake()
+        self.assertTrue(self.work(NEW))
+        self.assertEqual(len(set(seen)), 2)
 
     def test_pull_request_warns_about_weaker_tests(self):
         less = [(0, "\u2139 pass 2\n\u2139 fail 0\n\u2139 skipped 3\n")]

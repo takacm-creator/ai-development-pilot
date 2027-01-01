@@ -1142,7 +1142,7 @@ The page shows exactly the files of this pull request. It disappears after the m
 | The website builds as a Docker image | passed |
 | Tests of the project | {counts["tests"]} passed (before: {counts["tests_before"]}) |
 | Tests in a real browser, on the finished image | {counts["browser"]} passed (before: {counts["browser_before"]}) |
-| Look of the start page on desktop and phone, by an AI model | {seen} |
+| Look of the start page and of changed pages on desktop and phone, by an AI model | {seen} |
 | Extra tests by a second AI model | {counts["qa"]} passed |
 | Code review by a third AI model | no reason to stop |
 
@@ -1150,7 +1150,7 @@ The page shows exactly the files of this pull request. It disappears after the m
 
 {doubts}
 
-Tests and AI checks can miss a mistake. The AI saw only the start page as it first appears, and it does not judge taste. No human has looked at the page yet.
+Tests and AI checks can miss a mistake. The AI saw only the beginning and the end of the start page and of at most two pages whose own files were changed, without clicking anything. It compared them with the page before the change, if there was one, and it does not judge taste. No human has looked at the page yet.
 
 ## Your decision
 
