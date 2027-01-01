@@ -219,6 +219,16 @@ def run_next(
     return None
 
 
+def shown(inboxes):
+    """Return the jobs whose preview may stay. A refused version must not be seen."""
+    return {
+        path.stem
+        for inbox in inboxes
+        for path in inbox.glob("[0-9]*.json")
+        if not path.with_suffix(".refused").exists()
+    }
+
+
 def main(image, exchange, state, ledger):
     import fcntl
 
@@ -234,11 +244,7 @@ def main(image, exchange, state, ledger):
         changing = [place.folder for place in PROJECTS if place.change]
         for folder in changing:
             project.attempt(lambda folder=folder: project.sweep(state / folder))
-        waiting = {
-            path.stem
-            for folder in changing
-            for path in (exchange / folder / "inbox").glob("[0-9]*.json")
-        }
+        waiting = shown([exchange / folder / "inbox" for folder in changing])
         project.attempt(lambda: project.expire(waiting))
         for place in PROJECTS:
             if place.change:

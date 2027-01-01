@@ -48,6 +48,7 @@ class FakeGitHub:
         self.main, self.refs, self.pulls, self.posts = set(), {}, [], []
         self.commits = {BASE: {"tree": {"sha": "t" * 40}, "parents": []}}
         self.edits, self.broken, self.comments = [], {}, []
+        self.id = 1
 
     def editors(self, number):
         return self.edits
@@ -99,7 +100,8 @@ class FakeGitHub:
             return {}
         if path == "pulls":
             head = {"ref": data["head"], "sha": self.refs[data["head"]]}
-            pull = {"html_url": "https://pr/1", "head": head} | OPEN
+            head["repo"] = {"id": self.id}
+            pull = {"html_url": "https://pr/1", "head": head, "number": 90} | OPEN
             self.pulls.append(pull)
             return pull
         if path.endswith("/comments"):
@@ -285,7 +287,8 @@ class ExchangeTests(unittest.TestCase):
                 with self.assertRaises(Refused):
                     publisher.publish(self.github, job, result)
         self.github.issues[12] = make(12)
-        self.github.pulls = [{"html_url": "x", "head": {"ref": "ai/issue-12-other"}}]
+        head = {"ref": "ai/issue-12-other", "repo": {"id": self.github.id}}
+        self.github.pulls = [{"html_url": "x", "head": head}]
         with self.assertRaisesRegex(Refused, "already has an open"):
             publisher.publish(self.github, job, result)
         self.assertEqual(self.github.posts, [])
