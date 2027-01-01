@@ -2,9 +2,10 @@
 
 This program holds the GitHub App key, so it runs under its own account from a
 root-owned copy. It has no AI, never runs candidate code, imports nothing from this
-repository and has no merge action. It only ever makes a new branch with a pull request,
-or one comment on an issue whose job stopped. In the pilot a branch adds two new files. In
-a project it changes files, but only where the owner's issue allows it.
+repository and has no merge action. It makes a new branch with a pull request, adds a
+commit to its own open pull request when the owner asks for a correction, and explains in
+a comment why a job stopped. In the pilot a branch adds two new files. In a project it
+changes files, but only where the owner's issue allows it.
 """
 
 import ast
@@ -22,6 +23,7 @@ import sys
 import tarfile
 import time
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 LOGIN = "takacm-creator"
@@ -139,6 +141,31 @@ EDITS = """query($owner: String!, $name: String!, $number: Int!) {
       totalCount nodes { editor { ... on User { databaseId } } }
     } } } }"""
 
+COMMENT_EDITS = """query($node: ID!) {
+  node(id: $node) { ... on IssueComment {
+    userContentEdits(first: 100) {
+      totalCount nodes { editor { ... on User { databaseId } } }
+    } } } }"""
+# How a comment of the owner on a pull request starts if he wants a new version.
+WISH = re.compile(r"\s*change:\s*(\S.*)", re.IGNORECASE | re.DOTALL)
+WISHES = """
+The owner looked at the result and asked for these corrections. They win over the text
+above, and a later one wins over an earlier one.
+"""
+READY = """**The new version is ready.** The description at the top is up to date. {look} \
+If something is still wrong, write another comment that starts with `Change:`.
+"""
+EDITED = "a comment was edited by another person. Delete it and write a new one"
+# The package lists and the accepted passwords are read from the approved commit.
+REPAIR = (
+    "If the place is in your comment or in the issue, edit it there. That starts a new paid job,"
+    " normally at most US$0.40. A real password must be changed first, because GitHub"
+    " keeps earlier versions. If the place is in a file or a package, this pull request"
+    " cannot be repaired: correct it in the main version of the project, close this pull"
+    " request and copy your `Change:` comments into the issue. The AI team then starts"
+    " again from the corrected main version."
+)
+
 
 @dataclass(frozen=True)
 class Project:
@@ -208,7 +235,7 @@ class GitHub:
         import jwt
         import requests
 
-        self.repo = project.repo
+        self.repo, self.id = project.repo, project.id
         self.http = requests.Session()
         self.http.trust_env = False
         now = int(time.time())
@@ -281,21 +308,31 @@ class GitHub:
     def post(self, path, **data):
         return self._ask(self.http.post, path, json=data, timeout=30)
 
+    def patch(self, path, **data):
+        return self._ask(self.http.patch, path, json=data, timeout=30)
+
     def editors(self, number):
         """User ids of everyone who changed the issue text. None for unknown."""
         owner, name = self.repo.split("/")
         values = {"owner": owner, "name": name, "number": number}
+        return self._editors(EDITS, values, lambda data: data["repository"]["issue"])
+
+    def comment_editors(self, node):
+        """The same for one comment."""
+        return self._editors(COMMENT_EDITS, {"node": node}, lambda data: data["node"])
+
+    def _editors(self, query, values, find):
         reply = self._json(
             self.http.post(
                 f"{API}/graphql",
-                json={"query": EDITS, "variables": values},
+                json={"query": query, "variables": values},
                 timeout=15,
                 allow_redirects=False,
             )
         )
         if "errors" in reply:  # Often temporary, so do not treat it as a refusal.
             raise RuntimeError("the edit history cannot be read")
-        edits = reply["data"]["repository"]["issue"]["userContentEdits"]
+        edits = find(reply["data"])["userContentEdits"]
         require(edits["totalCount"] == len(edits["nodes"]), "too many edits to check")
         return [
             ((edit or {}).get("editor") or {}).get("databaseId")
@@ -333,6 +370,90 @@ def scope(issue):
         require(usable, "a folder after 'May change:' is not usable")
         require(not GUARDED.search(place), f"{place} is protected")
     return {"paths": places, "spec": spec}
+
+
+def own(github, pull):
+    """Tell whether a pull request can be from this program. A fork can use any name."""
+    head = pull["head"]
+    same = (head["repo"] or {}).get("id") == github.id
+    return same and head["ref"].startswith("ai/issue-")
+
+
+def opened(github, number):
+    """Return the open pull request that this program made for an issue, or None."""
+    for pull in pages(github, "pulls?state=open"):
+        mine = pull["head"]["ref"].startswith(f"ai/issue-{number}-")
+        if mine and own(github, pull):
+            return pull
+    return None
+
+
+def answered(github, pull, head, step):
+    """Do a step of a correction. If it is refused, the owner reads why, once."""
+    try:
+        return step()
+    except Refused as reason:
+        note = re.sub(f"[^{PLAIN[1:]}", "?", str(reason))[:300]
+        body = (
+            "**The AI team cannot start this correction.**\n\n"
+            f"Reason: `{note}`\n\nNo new job was started. It starts by itself when"
+            " this is repaired.\n\n"
+        )
+        mark = f"<!-- pilot-wish {sha256(note)[:12]}-{head[:12]} -->"
+        tell(github, pull, body + mark)
+        raise
+
+
+def wishes(github, pull):
+    """Return the corrections that the owner asked for, oldest first."""
+    found = []
+    for entry in pages(github, f"issues/{pull['number']}/comments?"):
+        wish = WISH.fullmatch((entry["body"] or "").replace("\r\n", "\n"))
+        if not wish or (entry["user"] or {}).get("id") != OWNER:
+            continue
+        editors = set(github.comment_editors(entry["node_id"]))
+        require(editors <= {OWNER}, EDITED)
+        found.append(wish[1].strip())
+    return found
+
+
+def request(github, issue):
+    """What the owner wants now: his issue, and his corrections of the open result."""
+    work, pull = scope(issue), opened(github, issue["number"])
+    if pull:
+        where = pull["number"], pull["head"]["sha"]
+        return answered(github, *where, lambda: wished(github, work, pull))
+    return work
+
+
+def wished(github, work, pull):
+    """Add the corrections to the requirement."""
+    found = wishes(github, pull)
+    if found:
+        listed = (f"\nCorrection {n}:\n{wish}\n" for n, wish in enumerate(found, 1))
+        work["spec"] += WISHES + "".join(listed)
+        usable = len(work["spec"]) <= 20_000 and "\0" not in work["spec"]
+        require(usable, "the issue and its corrections are too long")
+        work |= {"pull": pull["number"], "head": pull["head"]["sha"]}
+    return work
+
+
+def continued(github, work):
+    """Add the approved commit and what the pull request changes so far."""
+    base = github.get(f"compare/main...{work['head']}")["merge_base_commit"]["sha"]
+    work = work | {"base": base} | snapshot(github, base)
+    old, new, start = work["files"], snapshot(github, work["head"])["files"], {}
+    for path in sorted(old.keys() | new.keys()):
+        if path not in new:
+            start[path] = None
+        elif path not in old or old[path] != new[path]:
+            usual = old.get(path, ["100644"])[0]
+            require(new[path][0] == usual, f"{path} has other rights than usual")
+            try:
+                start[path] = base64.b64decode(new[path][1]).decode()
+            except UnicodeError as error:
+                raise Refused(f"{path} is not text") from error
+    return work | {"start": allowed(work, start)}
 
 
 def snapshot(github, base):
@@ -536,24 +657,26 @@ def read_once(path):
         raise Refused("the result cannot be read") from error
 
 
-def alone(github, inbox, receipts, number):
+def alone(github, inbox, receipts, number, mine=None):
     """Two changes of one project at the same time could contradict each other.
 
     An open pull request of the same issue counts, too: its preview must not be
-    replaced by the one of another version.
+    replaced by the one of another version. Only a correction of `mine` may go on.
     """
     for path in inbox.glob("[0-9]*.json"):
         other = int(path.name.partition("-")[0])
         busy = other != number and not (receipts / path.name).exists()
         require(not busy, f"it waits until issue {other} is done")
     for pull in pages(github, "pulls?state=open"):
-        other = pull["head"]["ref"].startswith("ai/issue-")
+        other = own(github, pull) and (mine is None or pull["number"] != mine)
         require(not other, "it waits until the open pull request is merged or closed")
 
 
-def outdated(github, path):
-    """Tell whether main has moved on since a job was written."""
+def outdated(github, path, head=None):
+    """Tell whether main or the corrected version moved on since a job was written."""
     job = json.loads(path.read_text(encoding="utf-8"))
+    if head:
+        return job.get("head") != head
     return job["base"] != github.get("branches/main")["commit"]["sha"]
 
 
@@ -563,7 +686,7 @@ def has_result(path, aside):
         return False
     try:
         result, job = read(path), json.loads(aside.read_text(encoding="utf-8"))
-        return result["base"] == job["base"]
+        return all(result.get(key) == job.get(key) for key in ("base", "head"))
     except (OSError, ValueError, KeyError, TypeError):
         return True  # Keep it. Its refusal will tell the owner.
 
@@ -581,7 +704,8 @@ def intake(github, inbox, say=print, receipts=None, preview=0):
             continue
         number = found["number"]
         try:
-            work = (scope if change else task)(approved(github, number))
+            issue = approved(github, number)
+            work = request(github, issue) if change else task(issue)
             path = inbox / f"{number}-{sha256(work['spec'])[:12]}.json"
             if not change:
                 unused(github, work["module"])
@@ -589,24 +713,35 @@ def intake(github, inbox, say=print, receipts=None, preview=0):
             wanted.add(path.name)
             aside = path.with_suffix(".withdrawn")
             done = change and (receipts / path.name).exists()
+            head = work.get("head")
+            found = inbox.parent / "outbox" / path.name
+            waits = head and not done and path.exists()
+            if waits and not has_result(found, path) and outdated(github, path, head):
+                path.unlink()  # The pull request changed before the job was done.
             if change and not done and not path.exists():
-                alone(github, inbox, receipts, number)
+                alone(github, inbox, receipts, number, work.get("pull"))
                 # Without a result, start again from the present state of main.
-                found = inbox.parent / "outbox" / path.name
                 if (
                     aside.exists()
-                    and not has_result(found, aside)
-                    and outdated(github, aside)
+                    and (head or not has_result(found, aside))
+                    and outdated(github, aside, head)
                 ):
                     aside.unlink()
             if aside.exists():
                 aside.replace(path)
             if path.exists():
                 continue
-            base = github.get("branches/main")["commit"]["sha"]
-            if change:
-                work |= snapshot(github, base) | {"preview": preview}
-            write(path, {"issue": number, "base": base, **work})
+            if "pull" in work:
+                work = answered(
+                    github, work["pull"], head, partial(continued, github, work)
+                )
+                work["preview"] = preview
+            else:
+                work["base"] = github.get("branches/main")["commit"]["sha"]
+                if change:
+                    work |= snapshot(github, work["base"]) | {"preview": preview}
+            path.with_suffix(".refused").unlink(missing_ok=True)
+            write(path, {"issue": number, **work})
             say(f"issue {number}: accepted")
         except Refused as reason:
             say(f"issue {number}: not accepted: {reason}")
@@ -628,8 +763,8 @@ def plain(value, limit):
 def same_job(job, result):
     """Check a result against the job that this program itself wrote."""
     require(isinstance(result, dict), "the result is not an object")
-    for key in ("issue", "base"):
-        require(result.get(key) == job[key], f"the result has another {key}")
+    for key in ("issue", "base", "head"):
+        require(result.get(key) == job.get(key), f"the result has another {key}")
     require(result.get("spec") == sha256(job["spec"]), "another requirement")
 
 
@@ -687,6 +822,10 @@ def allowed(job, changes):
         except UnicodeError as error:
             raise Refused(f"{path} is not valid text") from error
         size += len(json.dumps(source))  # As it is handed over, well below LIMIT.
+    for path, source in job.get("start", {}).items():
+        if source and path not in job["files"] and TESTS.search(path):
+            kept = (changes.get(path) or "").strip()
+            require(kept, f"{path} is a test and must stay")
     require(size <= 250_000, "the change is too large")
     return changes
 
@@ -962,8 +1101,10 @@ def describe_change(job, result):
     steps = [
         "Wait for GitHub's green tick. It builds and tests everything again.",
         (
-            "If the result is what you asked for, merge. If not, close this pull"
-            " request and make the issue clearer."
+            "If the result is what you asked for, merge. If not, write a comment below"
+            " that starts with `Change:` and say what should be different. That starts a"
+            " new paid job, normally at most US$0.40, and the new version appears here."
+            " If you do not want the change at all, close this pull request."
         ),
     ]
     if result.get("preview"):
@@ -1031,6 +1172,23 @@ def explain(job, result):
     cause, advice = STOPS[why]
     label = "Its remark" if why in ("doubt", "look") else "Detail"
     remark = f"\n\n{label}: `{note}`" if note else ""
+    if "pull" in job:
+        mine = "your last comment that starts with `Change:`"
+        advice = advice.replace("the text of this issue", mine)
+        advice = advice.replace("wording of this issue", "wording of your comment")
+        ended = " Its preview has ended." if job.get("preview") else ""
+        if why == "refused":  # It was finished, so its preview has started.
+            ended = (
+                " Do not decide by the preview: for a few minutes, it can show a version"
+                " that was not published."
+            )
+        return f"""**The AI team could not make this correction and did not change this pull request.**{ended}
+
+{cause}{remark}
+
+{REPAIR if why in ("secret", "package") else advice}
+
+<!-- pilot-job {number}-{result["spec"][:12]}-{job["head"][:12]} -->"""
     return f"""**The AI team stopped working on this issue, so there is no pull request.**
 
 {cause}{remark}
@@ -1041,9 +1199,14 @@ def explain(job, result):
 
 
 def comment(github, job, result):
-    body, number = explain(job, result), job["issue"]
-    now = wording(approved(github, number))
+    body = explain(job, result)
+    now = wanted_now(github, job)
     require(now == job["spec"], "the issue changed after the work started")
+    return tell(github, job.get("pull", job["issue"]), body)
+
+
+def tell(github, number, body):
+    """Write a comment once. Its last line is a mark that no other comment has."""
     mark = body.rpartition("\n")[2]
     for old in pages(github, f"issues/{number}/comments?"):
         app = (old.get("performed_via_github_app") or {}).get("id")
@@ -1081,7 +1244,42 @@ def store_change(github, job, result):
     return tree
 
 
+def wanted_now(github, job):
+    """The owner's present wish in the same form as in the job."""
+    issue = approved(github, job["issue"])
+    return request(github, issue)["spec"] if "paths" in job else wording(issue)
+
+
+def improve(github, job, result):
+    """Add the corrected version as a new commit to the open pull request."""
+    verify_change(job, result)
+    now = wanted_now(github, job)
+    require(now == job["spec"], "the issue changed after the work started")
+    pull = opened(github, job["issue"])
+    branch, head = pull["head"]["ref"], pull["head"]["sha"]
+    tree = store_change(github, job, result)
+    if head == job["head"]:
+        message = f"{pull['title']}: correction"
+        commit = github.post("git/commits", message=message, tree=tree, parents=[head])
+        head = commit["sha"]
+        github.patch(f"git/refs/heads/{branch}", sha=head, force=False)
+    else:  # After a crash, continue only from exactly the commit made here.
+        commit = github.get(f"git/commits/{head}")
+        parents = [parent["sha"] for parent in commit["parents"]]
+        same = commit["tree"]["sha"] == tree and parents == [job["head"]]
+        require(same, "the pull request changed after the work started")
+    github.patch(f"pulls/{job['pull']}", body=describe_change(job, result))
+    look = "There is no preview of it."
+    if result.get("preview"):
+        look = "Please look at the page again."
+    mark = f"<!-- pilot-version {head[:12]} -->"
+    tell(github, job["pull"], f"{READY.format(look=look)}\n{mark}")
+    return pull["html_url"]
+
+
 def publish(github, job, result):
+    if "pull" in job:
+        return improve(github, job, result)
     change = "paths" in job
     files = (verify_change if change else verify)(job, result)
     number, base = job["issue"], job["base"]
@@ -1091,7 +1289,8 @@ def publish(github, job, result):
     mine = github.get(f"pulls?state=all&head={LOGIN}:{branch}")
     if not mine:
         for pull in pages(github, "pulls?state=open"):
-            if pull["head"]["ref"].startswith(f"ai/issue-{number}-"):
+            same = pull["head"]["ref"].startswith(f"ai/issue-{number}-")
+            if same and own(github, pull):
                 raise Waiting("this issue already has an open pull request")
         if not change:
             unused(github, job["module"])
@@ -1135,26 +1334,33 @@ def refusal(github, job, reason):
     Without this, the project would wait for the job forever and nobody would know.
     """
     note = re.sub(f"[^{PLAIN[1:]}", "?", str(reason))[:300]
-    stopped = {"issue": job["issue"], "base": job["base"], "spec": sha256(job["spec"])}
+    stopped = {key: job[key] for key in ("issue", "base", "head") if key in job}
+    stopped["spec"] = sha256(job["spec"])
     return comment(github, job, stopped | {"why": "refused", "note": note})
 
 
-def settle(github, job, found):
+def settle(github, job, found, refused):
     """Publish one result, or explain on the issue why there is none."""
     try:
         result = read(found)
         if "paths" in job and isinstance(result, dict):
             # The worker does the job again, see project.finished().
-            earlier = result.get("base", job["base"]) != job["base"]
+            earlier = any(
+                result.get(key, job.get(key)) != job.get(key)
+                for key in ("base", "head")
+            )
             if earlier:
                 raise Waiting("the result belongs to an earlier approval")
         ended = isinstance(result, dict) and result.get("stage") == "blocked"
-        return (comment if ended else publish)(github, job, result)
+        url = (comment if ended else publish)(github, job, result)
+        refused.unlink(missing_ok=True)  # An earlier try may have left it.
+        return url
     except Waiting:
         raise
     except Refused as reason:
         if "paths" not in job:
             raise
+        refused.touch()  # The worker ends the preview of this version.
         return refusal(github, job, reason)
 
 
@@ -1168,7 +1374,7 @@ def deliver(github, inbox, outbox, receipts, say=print):
         number = source.name.partition("-")[0]
         try:
             job = json.loads(source.read_text(encoding="utf-8"))
-            url = settle(github, job, found)
+            url = settle(github, job, found, source.with_suffix(".refused"))
             write(receipt, {"url": url})
             say(f"issue {number}: {url}")
         except Refused as reason:

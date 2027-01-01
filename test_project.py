@@ -937,6 +937,7 @@ class ProjectTests(unittest.TestCase):
         self.intake()
         self.work(NEW)
         head = {"ref": "ai/issue-5-000000000000", "sha": "0" * 40}
+        head["repo"] = {"id": self.github.id}
         self.github.pulls.append({"head": head, "state": "open", "merged_at": None})
         self.assertEqual(self.deliver(), 0)
         self.assertEqual(self.github.comments, [])
