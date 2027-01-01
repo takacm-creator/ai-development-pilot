@@ -23,9 +23,11 @@ from unittest.mock import patch
 
 import project
 import publisher
+import safety
 import worker
 from models import ModelError, Purse, Reply
 from publisher import OWNER, Refused
+from sandbox import RunnerError
 from test_publisher import FakeGitHub
 
 BASE = "b" * 40
@@ -112,6 +114,7 @@ class FakeDocker:
         self.outcomes = {"build": [(0, "")], "unit": [], "browser": []} | outcomes
         self.built, self.closed, self.extra = [], 0, False
         self.shown, self.stopped = [], 0
+        self.places, self.weak, self.searched = [], [], []
         self.first = {"unit": NODE.format(4), "browser": PLAY.format(4)}
 
     def __call__(self, name):
@@ -130,6 +133,31 @@ class FakeDocker:
         self.built.append(names)
         self.extra = any("/extra-" in name for name in names)
         return self._next("build", (0, ""))
+
+    def passwords(self, folder):
+        """The first two looks are at the issue and at the approved project.
+
+        `places` holds one entry per look: {file: (line, rule)}.
+        """
+        texts = {
+            p.relative_to(folder).as_posix(): p.read_text(encoding="utf-8")
+            for p in folder.rglob("*")
+            if p.is_file()
+        }
+        self.searched.append(sorted(texts.values()))
+        found = self.places.pop(0) if self.places else {}
+        return [
+            (name, line + 1, line + 1, rule)
+            for name, text in texts.items()
+            for part, (line, rule) in found.items()
+            if part in text
+        ]
+
+    def packages(self, folder):
+        self.listed = sorted(p.name for p in folder.iterdir())
+        if isinstance(self.weak, Exception):
+            raise self.weak
+        return self.weak
 
     def workshop(self):
         return "workshop"
@@ -308,6 +336,221 @@ class ProjectTests(unittest.TestCase):
         names = ["closed", "log.txt", "look.jpg", "result.json", "started"]
         self.assertEqual(kept, names)
 
+    def lock(self):
+        """Give the approved project a list of its packages."""
+        self.github.files["package-lock.json"] = ("100644", b"{}")
+        self.github.commits[BASE]["tree"]["sha"] = project.tree_hash(self.github.files)
+        self.github.packed = packed(self.github.files)
+
+    def test_password_in_the_project_stops_the_job_before_any_ai(self):
+        for places, text in (
+            ([{}, {"a = 1": (1, "key-x")}], "Detail: `src/lib/shop.ts line 1 (key-x)`"),
+            ([{"discount": (3, "key-x")}], "Detail: `line 1 of this issue (key-x)`"),
+            ([{"discount": (1, "key-x")}], "Detail: `the title of this issue (key-x)`"),
+        ):
+            with self.subTest(text):
+                self.setUp()
+                self.docker.places = places
+                self.intake()
+                self.assertFalse(self.work(replies=[]))
+                self.assertEqual((self.prompts, self.look_prompts), ([], []))
+                self.assertEqual(self.docker.built, [])
+                body = self.stopped()
+                self.assertIn(publisher.STOPS["secret"][0], body)
+                self.assertIn(text, body)
+
+    def test_issue_and_project_are_searched(self):
+        self.intake()
+        self.assertTrue(self.work(NEW))
+        issue, whole, change = self.docker.searched
+        self.assertEqual(len(issue), 1)
+        self.assertIn("Show a discount.", issue[0])
+        self.assertEqual(whole, sorted("\n" + text for text in FILES.values()))
+        self.assertEqual(change, sorted("\n" + text for text in NEW.values()))
+
+    def accept(self, text):
+        self.github.files[".passwords-accepted"] = ("100644", text.encode())
+        self.github.commits[BASE]["tree"]["sha"] = project.tree_hash(self.github.files)
+        self.github.packed = packed(self.github.files)
+
+    def test_owner_can_accept_a_false_alarm(self):
+        self.accept("other.ts key-x\r\nsrc/lib/shop.ts key-x\r\n")
+        self.docker.places = [{}, {"a = 1": (1, "key-x")}]
+        self.intake()
+        self.assertTrue(self.work(NEW))
+        self.assertEqual(self.deliver(), 0, self.said)
+        body = next(d["body"] for p, d in self.github.posts if p == "pulls")
+        self.assertIn("files | no others than those you accepted in", body)
+        for name in (".passwords-accepted", "osv-scanner.toml"):
+            self.assertTrue(publisher.GUARDED.search(name))
+
+    def test_accepted_place_counts_for_a_change_too(self):
+        self.accept("src/lib/shop.ts key-x\n")
+        self.docker.places = [{}, {}, {"a = 2": (1, "key-x")}]
+        self.intake()
+        self.assertTrue(self.work(NEW))
+
+    def test_lists_of_packages_are_protected(self):
+        for name in (
+            "package-lock.json",
+            "pnpm-lock.yaml",
+            "npm-shrinkwrap.json",
+            "yarn.lock",
+            "requirements.txt",
+            "requirements-dev.txt",
+            "go.mod",
+        ):
+            for path in (name, f"src/{name}", f"src/{name.upper()}"):
+                with self.subTest(path):
+                    self.assertTrue(safety.LISTS.search(path))
+                    self.assertTrue(publisher.GUARDED.search(path))
+
+    def test_another_rule_or_file_is_not_accepted(self):
+        for text in ("src/lib/shop.ts key-y\n", "src/lib/shop key-x\n", "key-x\n"):
+            with self.subTest(text):
+                self.setUp()
+                self.accept(text)
+                self.docker.places = [{}, {"a = 1": (1, "key-x")}]
+                self.intake()
+                self.assertFalse(self.work(replies=[]))
+                self.assertEqual(self.prompts, [])
+                self.assertIn(publisher.STOPS["secret"][0], self.stopped())
+
+    def test_password_written_by_the_ai_goes_back_to_it(self):
+        self.docker.places = [{}, {}, {"a = 2": (1, "key-x")}]
+        self.intake()
+        second = {"src/lib/shop.ts": "export const a = 3;\n"}
+        self.assertTrue(self.work(NEW, second))
+        self.assertIn("src/lib/shop.ts line 1", self.prompts[1])
+        self.assertIn("This is a correction", self.prompts[1])
+        # No other model saw the version with the password, and it was not built.
+        self.assertEqual((len(self.look_prompts), len(self.prompts)), (1, 4))
+
+    def test_old_line_that_moves_is_not_the_developers_fault(self):
+        moved = {
+            "src/lib/shop.ts": "// new\nexport const a = 1;\nexport const b = 2;\n"
+        }
+        self.docker.places = [{}, {}, {"b = 2": (2, "key-x")}]
+        self.intake()
+        self.assertTrue(self.work(moved))
+        # Other spaces and line endings do not matter.
+        self.setUp()
+        moved = {"src/lib/shop.ts": "// new\r\n  export const a = 1;\r\n"}
+        self.docker.places = [{}, {}, {"a = 1": (2, "key-x")}]
+        self.intake()
+        self.assertTrue(self.work(moved))
+        # Only the complete line counts as known.
+        self.setUp()
+        near = {"src/lib/shop.ts": "// new\nexport const a = 1; // x\n"}
+        self.docker.places = [{}, {}, {"a = 1": (2, "key-x")}]
+        self.intake()
+        self.assertTrue(self.work(near, NEW))
+        self.assertIn("src/lib/shop.ts line 2", self.prompts[1])
+
+    def test_foreign_code_that_was_there_may_move(self):
+        tag = '<script src="https://cdn.test/a.js"></script>\n'
+        self.github.files["src/pages/index.astro"] = ("100644", tag.encode())
+        self.github.commits[BASE]["tree"]["sha"] = project.tree_hash(self.github.files)
+        self.github.packed = packed(self.github.files)
+        self.intake()
+        self.assertTrue(self.work({"src/pages/other.astro": tag}))
+
+    def test_code_from_another_server_goes_back_to_the_developer(self):
+        self.intake()
+        bad = {
+            "src/pages/index.astro": '<script src="https://cdn.test/a.js"></script>\n'
+        }
+        self.assertTrue(self.work(bad, NEW | {"src/pages/index.astro": "<p>2</p>\n"}))
+        self.assertIn("https://cdn.test/a.js", self.prompts[1])
+        self.assertIn("src/pages/index.astro", self.prompts[1])
+
+    def test_dangerous_package_stops_the_job_before_the_installation(self):
+        for weak, text in (
+            ([("flat 0.1.1", 11.0, "malicious")], "flat 0.1.1 is known as malicious"),
+            (
+                [("mini 0.0.8", 9.8, "9.8 of 10"), ("dom 3.2", 7.5, "7.5 of 10")],
+                "mini 0.0.8 has a critical weakness",
+            ),
+            ([("edge 1.0", 9.0, "rated critical")], "edge 1.0 has a critical weakness"),
+        ):
+            with self.subTest(text):
+                self.setUp()
+                self.lock()
+                self.docker.weak = weak
+                self.intake()
+                self.assertFalse(self.work(replies=[]))
+                self.assertEqual((self.prompts, self.docker.built), ([], []))
+                body = self.stopped()
+                self.assertIn(publisher.STOPS["package"][0], body)
+                self.assertIn(text, body)
+                self.assertNotIn("dom 3.2", body)
+
+    def test_smaller_weaknesses_are_shown_to_the_owner(self):
+        self.lock()
+        self.docker.weak = [
+            (f"dom{n} 3.2.2", 8.9 - n, f"{8.9 - n:.1f} of 10") for n in range(7)
+        ]
+        self.intake()
+        self.assertTrue(self.work(NEW))
+        self.assertEqual(self.docker.listed, ["package-lock.json"])
+        self.assertEqual(self.deliver(), 0, self.said)
+        body = next(d["body"] for p, d in self.github.posts if p == "pulls")
+        self.assertIn("passwords and keys in the files | none found |", body)
+        self.assertIn(
+            "| no critical one known, 7 packages with others, see below |", body
+        )
+        self.assertIn("- `dom0 3.2.2` (8.9 of 10)", body)
+        self.assertNotIn("dom5", body)
+
+    def test_pull_request_tells_when_packages_were_not_checked(self):
+        for lock, text in (
+            (False, "not checked, no usable package list found"),
+            (True, "none found"),
+        ):
+            with self.subTest(text):
+                self.setUp()
+                if lock:
+                    self.lock()
+                self.intake()
+                self.assertTrue(self.work(NEW))
+                self.assertEqual(self.deliver(), 0, self.said)
+                body = next(d["body"] for p, d in self.github.posts if p == "pulls")
+                self.assertIn(
+                    f"| Known weaknesses of the installed packages | {text} |", body
+                )
+
+    def test_package_check_without_an_answer_is_a_technical_fault(self):
+        self.lock()
+        self.docker.weak = RunnerError("no answer")
+        self.intake()
+        self.assertFalse(self.work(replies=[]))
+        self.assertEqual(self.prompts, [])
+        self.assertIn(publisher.STOPS["fault"][0], self.stopped())
+
+    def test_unusable_package_report_is_refused(self):
+        self.intake()
+        self.assertTrue(self.work(NEW))
+        (path,) = self.dirs["outbox"].glob("*.json")
+        result = json.loads(path.read_text(encoding="utf-8"))
+        job = json.loads((self.dirs["inbox"] / path.name).read_text(encoding="utf-8"))
+        publisher.verify_change(job, result)
+        for value in (
+            [],
+            {"count": 1},
+            {"count": 0, "worst": [["a 1", "5.0 of 10"]]},
+            {"count": 1, "worst": [["a `1`", "5.0 of 10"]]},
+            {"count": 1, "worst": [["a 1", "9.0 of 10"]]},
+            {"count": 1, "worst": [["a 1", "rated critical"]]},
+            {"count": 9, "worst": [["a 1", "5.0 of 10"]] * 6},
+            {"count": -1, "worst": []},
+        ):
+            with self.subTest(value), self.assertRaisesRegex(Refused, "packages"):
+                publisher.verify_change(job, result | {"packages": value})
+        with self.assertRaises(Refused):
+            publisher.verify_change(
+                job, {k: v for k, v in result.items() if k != "packages"}
+            )
+
     def test_broken_page_goes_back_to_the_developer(self):
         self.looks = [{"verdict": "block", "notes": ["The price is cut off."]}, PASS]
         self.intake()
@@ -429,7 +672,7 @@ class ProjectTests(unittest.TestCase):
         self.assertIn("The price is small.", log.read_text(encoding="utf-8"))
 
     def test_every_check_is_required(self):
-        gates = ["build", "tests", "browser", "look", "qa", "review"]
+        gates = ["safety", "build", "tests", "browser", "look", "qa", "review"]
         self.assertEqual(publisher.CHANGE_GATES, gates)
 
     def test_design_check_gets_the_wish_without_quoted_code(self):
