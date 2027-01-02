@@ -58,6 +58,10 @@ class AskTests(unittest.TestCase):
         (self.dir / "plan").write_text(json.dumps(plan))
         return models.ask("lab/model", "question", self.purse, "10:qa")
 
+    def waits(self, sleep):
+        """Only our own waits. Python itself sleeps for moments while a program ends."""
+        return [c.args[0] for c in sleep.call_args_list if c.args[0] >= 1]
+
     def fails(self, cost, spent, *plan):
         with self.assertRaises(models.ModelError) as caught:
             self.ask(*plan)
@@ -136,7 +140,7 @@ class AskTests(unittest.TestCase):
             reply = self.ask(busy, busy, {})
         self.assertEqual((reply.data, reply.cost), ({"ok": True}, 1235))
         self.assertEqual(self.purse.spent(), 1235)
-        self.assertEqual([c.args[0] for c in sleep.call_args_list], [30, 60])
+        self.assertEqual(self.waits(sleep), [30, 60])
 
     def test_provider_that_stays_busy_ends_the_question_for_free(self):
         with patch.object(models.time, "sleep"):
@@ -158,7 +162,7 @@ class AskTests(unittest.TestCase):
             for count, change in enumerate(doubtful, 1):
                 with self.subTest(change):
                     self.fails(None, count * models.RESERVE, {"report": BUSY | change})
-        sleep.assert_not_called()
+        self.assertEqual(self.waits(sleep), [])
 
     def test_timeout_keeps_the_reservation(self):
         with patch.object(models, "SECONDS", 1):
