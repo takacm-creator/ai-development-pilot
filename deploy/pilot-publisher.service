@@ -17,7 +17,7 @@ NoNewPrivileges=yes
 CapabilityBoundingSet=
 ProtectSystem=strict
 # A dash means that a missing project folder does not stop the pilot.
-ReadWritePaths=/srv/pilot/inbox -/srv/pilot/webapp/inbox
+ReadWritePaths=/srv/pilot/inbox -/srv/pilot/webapp/inbox -/srv/pilot/webapp/status
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

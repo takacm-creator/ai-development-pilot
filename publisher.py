@@ -122,9 +122,9 @@ STOPS = {
     "unusable": ("One of the AI roles gave an answer that could not be used.", RETRY),
     "time": ("The job took longer than its time limit.", RETRY),
     "limit": (
-        "A spending limit was reached, for this job or for the whole pilot.",
+        "A spending limit was reached: the one of this job or the total one.",
         (
-            "Check the spending first. If the limit for the whole pilot is used up, a"
+            "Check the spending first. If the total limit is used up, a"
             " new job would stop as well."
         ),
     ),
@@ -178,12 +178,25 @@ class Project:
     id: int
     change: bool = False  # True: jobs change the existing project.
     preview: int = 0  # Port of the server where the owner can look at the result.
-    real: bool = False  # True: paid from the owner's limit for real projects.
+    # True: paid from the owner's limit for real projects. False: practice.
+    real: bool | None = None
+
+    def __post_init__(self):
+        # Forgotten, a real project would be paid from the practice limit.
+        if self.change and self.real is None:
+            raise ValueError(f"{self.repo}: say whether it is practice or real")
 
 
 PROJECTS = (
     Project("", f"{LOGIN}/ai-development-pilot", 1501959851),
-    Project("webapp", f"{LOGIN}/ai-webapp-pilot", 1516811406, True, preview=8090),
+    Project(
+        "webapp",
+        f"{LOGIN}/ai-webapp-pilot",
+        1516811406,
+        True,
+        preview=8090,
+        real=False,
+    ),
 )
 CHANGE_GATES = ["safety", "build", "tests", "browser", "look", "qa", "review"]
 COUNTED = {"tests", "browser", "qa", "tests_before", "browser_before", "skipped"}
@@ -694,10 +707,12 @@ def alone(github, inbox, receipts, number, mine=None):
     for path in inbox.glob("[0-9]*.json"):
         other = int(path.name.partition("-")[0])
         busy = other != number and not (receipts / path.name).exists()
-        require(not busy, f"it waits until issue {other} is done")
+        if busy:
+            raise Waiting(f"it waits until issue {other} is done")
     for pull in pages(github, "pulls?state=open"):
         other = own(github, pull) and (mine is None or pull["number"] != mine)
-        require(not other, "it waits until the open pull request is merged or closed")
+        if other:
+            raise Waiting("it waits until the open pull request is merged or closed")
 
 
 def outdated(github, path, head=None):
@@ -719,7 +734,51 @@ def has_result(path, aside):
         return True  # Keep it. Its refusal will tell the owner.
 
 
-def intake(github, inbox, say=print, receipts=None, preview=0):
+class Teller:
+    """Keep one file per order for the agent of the project. Without a folder, keep none.
+
+    The agent may only read it. It has no access to GitHub, so an answer holds the
+    whole text that the owner sees there. A failure must never hold up the work.
+    """
+
+    def __init__(self, folder=None):
+        self.folder = folder
+
+    def __call__(self, number, **news):
+        if not self.folder or not self.folder.is_dir():
+            return
+        path = self.folder / f"{number}.json"
+        try:
+            old = dict(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError, TypeError):
+            old = {"issue": number}
+        if old | news == old:
+            return
+        try:
+            write(path, old | news | {"since": time.strftime("%Y-%m-%d %H:%M %Z")})
+        except OSError as error:
+            print(f"issue {number}: state not written: {type(error).__name__}")
+
+    def close(self, still_open):
+        """Every other order was closed, or the owner took its label away."""
+        if self.folder and self.folder.is_dir():
+            for path in self.folder.glob("[0-9]*.json"):
+                if path.stem.isdecimal() and int(path.stem) not in still_open:
+                    self(int(path.stem), order="closed", reason="")
+
+
+QUIET = Teller()
+
+
+def kept(receipt):
+    """The answer that was given to a job. Only the state for the agent needs it."""
+    try:
+        return json.loads(receipt.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def intake(github, inbox, say=print, receipts=None, preview=0, status=QUIET):
     """Save approved issues and set withdrawn ones aside. Count unexpected errors.
 
     The jobs of a project come with `receipts`. They are taken one at a time.
@@ -731,8 +790,10 @@ def intake(github, inbox, say=print, receipts=None, preview=0):
         if "pull_request" in found:
             continue
         number = found["number"]
+        known = {}  # The agent must not read what somebody else wrote.
         try:
             issue = approved(github, number)
+            known = {"title": issue["title"]}
             work = request(github, issue) if change else task(issue)
             path = inbox / f"{number}-{sha256(work['spec'])[:12]}.json"
             if not change:
@@ -758,6 +819,9 @@ def intake(github, inbox, say=print, receipts=None, preview=0):
             if aside.exists():
                 aside.replace(path)
             if path.exists():
+                order = "answered" if done else "accepted"
+                answer = kept(receipts / path.name) if done else None
+                status(number, **known, order=order, reason="", answer=answer)
                 continue
             if "pull" in work:
                 work = answered(
@@ -771,8 +835,11 @@ def intake(github, inbox, say=print, receipts=None, preview=0):
             path.with_suffix(".refused").unlink(missing_ok=True)
             write(path, {"issue": number, **work})
             say(f"issue {number}: accepted")
+            status(number, **known, order="accepted", reason="", answer=None)
         except Refused as reason:
             say(f"issue {number}: not accepted: {reason}")
+            order = "waiting" if isinstance(reason, Waiting) else "not accepted"
+            status(number, **known, order=order, reason=str(reason))
         except Exception as error:  # noqa: BLE001 - try the other issues
             unsure.add(number)
             say(f"issue {number}: failed: {type(error).__name__}")
@@ -781,6 +848,7 @@ def intake(github, inbox, say=print, receipts=None, preview=0):
         if path.name not in wanted and number not in unsure:
             path.replace(path.with_suffix(".withdrawn"))
             say(f"issue {number}: closed, changed or withdrawn")
+    status.close({issue["number"] for issue in listed})
     return len(unsure)
 
 
@@ -1233,10 +1301,13 @@ def explain(job, result):
 
 
 def comment(github, job, result):
+    """Explain a stop to the owner. Return the answer for the receipt."""
     body = explain(job, result)
     now = wanted_now(github, job)
     require(now == job["spec"], "the issue changed after the work started")
-    return tell(github, job.get("pull", job["issue"]), body)
+    url = tell(github, job.get("pull", job["issue"]), body)
+    text = body.rpartition("\n")[0].strip()  # Without the mark.
+    return {"result": "stopped", "url": url, "text": text}
 
 
 def tell(github, number, body):
@@ -1374,7 +1445,10 @@ def refusal(github, job, reason):
 
 
 def settle(github, job, found, refused):
-    """Publish one result, or explain on the issue why there is none."""
+    """Publish one result, or explain on the issue why there is none.
+
+    Return the answer that the owner got, for the receipt.
+    """
     try:
         result = read(found)
         if "paths" in job and isinstance(result, dict):
@@ -1386,9 +1460,14 @@ def settle(github, job, found, refused):
             if earlier:
                 raise Waiting("the result belongs to an earlier approval")
         ended = isinstance(result, dict) and result.get("stage") == "blocked"
-        url = (comment if ended else publish)(github, job, result)
+        if ended:
+            answer = comment(github, job, result)
+        else:
+            answer = {"result": "ready", "url": publish(github, job, result)}
+            if "paths" in job:
+                answer["text"] = describe_change(job, result)
         refused.unlink(missing_ok=True)  # An earlier try may have left it.
-        return url
+        return answer
     except Waiting:
         raise
     except Refused as reason:
@@ -1398,7 +1477,7 @@ def settle(github, job, found, refused):
         return refusal(github, job, reason)
 
 
-def deliver(github, inbox, outbox, receipts, say=print):
+def deliver(github, inbox, outbox, receipts, say=print, status=QUIET):
     """Publish finished jobs and explain stopped ones. Count unexpected errors, but try every job."""
     problems = 0
     for source in sorted(inbox.glob("[0-9]*.json")):
@@ -1408,9 +1487,10 @@ def deliver(github, inbox, outbox, receipts, say=print):
         number = source.name.partition("-")[0]
         try:
             job = json.loads(source.read_text(encoding="utf-8"))
-            url = settle(github, job, found, source.with_suffix(".refused"))
-            write(receipt, {"url": url})
-            say(f"issue {number}: {url}")
+            answer = settle(github, job, found, source.with_suffix(".refused"))
+            write(receipt, answer)
+            say(f"issue {number}: {answer['url']}")
+            status(job["issue"], order="answered", reason="", answer=answer)
         except Refused as reason:
             say(f"issue {number}: not published: {reason}")
         except Exception as error:  # noqa: BLE001 - try the other jobs
@@ -1435,8 +1515,11 @@ def serve(key, project, exchange, receipts):
         try:
             hold(False)
             own = receipts if project.change else None
-            problems = intake(github, inbox, receipts=own, preview=project.preview)
-            return problems + deliver(github, inbox, outbox, receipts)
+            status = Teller(exchange / "status") if project.change else QUIET
+            problems = intake(
+                github, inbox, receipts=own, preview=project.preview, status=status
+            )
+            return problems + deliver(github, inbox, outbox, receipts, status=status)
         finally:
             hold(True)
 
