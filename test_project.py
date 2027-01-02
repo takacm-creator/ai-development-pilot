@@ -247,7 +247,8 @@ class ProjectTests(unittest.TestCase):
                 target.write_bytes(text.encode())
             return 300
 
-        def ask(model, prompt, purse, label, picture=None):
+        def ask(model, prompt, purse, label, picture=None, until=None):
+            self.assertGreater(until, 0)  # When the hour of the job ends.
             if picture:
                 self.assertEqual(model, "mistralai/mistral-5-flash")
                 self.assertEqual(picture.read_bytes(), b"picture")
@@ -760,6 +761,13 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(self.prompts[0], self.prompts[1])
         self.assertNotIn("This is a correction", self.prompts[1])
 
+    def test_busy_provider_is_not_awaited_beyond_the_hour(self):
+        self.intake()
+        with patch.object(project, "SECONDS", 20), patch("models.time.sleep") as sleep:
+            self.assertFalse(self.work(Busy("busy", 0), replies=[]))
+        sleep.assert_not_called()
+        self.assertIn(publisher.STOPS["fault"][0], self.stopped())
+
     def test_agent_that_was_refused_costs_nothing(self):
         refusal = {"failed": True, "failure": "HTTP 429: Provider returned error"}
         folder = self.root / "job/copy"
@@ -859,19 +867,39 @@ class ProjectTests(unittest.TestCase):
 
     def test_model_must_read_the_code_of_the_earlier_picture(self):
         wrong = PASS | {"before": "12"}
-        for looks, done in (([wrong, PASS], True), ([wrong, wrong], False)):
-            with self.subTest(done):
+        for looks in ([wrong, PASS], [wrong, wrong, PASS]):
+            with self.subTest(len(looks)):
                 self.setUp()
                 self.looks = [dict(look) for look in looks]
-                self.docker.long = {"/"}  # So that a second code is there.
+                count = len(looks)
+                self.docker.shoot = lambda marks, page, count=count: (
+                    setattr(self.docker, "marks", [marks[0]] * count),
+                    ([b"picture"], ""),
+                )[1]
+                self.intake()
+                self.assertTrue(self.work(NEW))
+                self.assertEqual(self.looks, [])
+                # Only after two wrong answers, the page is judged by itself.
+                found = ["before-1-1.jpg" in text for text in self.look_prompts]
+                self.assertEqual(found, [True, True, False][:count])
+
+    def test_mistake_on_the_finished_page_survives_a_misread_earlier_one(self):
+        good = PASS | {"before": "12"}
+        bad = {"verdict": "block", "notes": ["The bar covers the price."]}
+        bad |= {"before": "12"}
+        fixed = {"src/lib/shop.ts": "export const a = 3;\n"}
+        for looks in ([bad, bad], [bad, good], [good, bad]):
+            with self.subTest([look["verdict"] for look in looks]):
+                self.setUp()
+                self.looks = [dict(look) for look in looks]
                 self.docker.shoot = lambda marks, page: (
                     setattr(self.docker, "marks", [marks[0]] * 2),
                     ([b"picture"], ""),
                 )[1]
                 self.intake()
-                replies = [WRITTEN, PASS] if done else []
-                self.assertEqual(self.work(NEW, replies=replies), done)
-                self.assertEqual(self.looks, [])  # It was asked twice.
+                self.assertTrue(self.work(NEW, fixed))
+                self.assertIn("The bar covers the price.", self.prompts[1])
+                self.assertEqual(len(self.look_prompts), 3)  # One in the second round.
 
     def test_start_page_and_changed_pages_are_looked_at(self):
         self.intake()
@@ -1094,8 +1122,8 @@ class ProjectTests(unittest.TestCase):
         (path,) = self.intake()
         job = json.loads(path.read_text(encoding="utf-8"))
         for changes, reason in (
-            ({}, "1 to 40 files"),
-            ({f"src/{n}.ts": "x" for n in range(41)}, "1 to 40 files"),
+            ({}, "no change"),
+            ({f"src/{n}.ts": "x" for n in range(41)}, "41 files, and 40 are allowed"),
             ({"README.md": "x"}, "outside"),
             ({"srcx/a.ts": "x"}, "outside"),
             ({"../src/a.ts": "x"}, "file name"),
@@ -1488,7 +1516,8 @@ class ProjectTests(unittest.TestCase):
         self.assertFalse(self.work(*rounds, replies=[{"reason": why}]))
         body = self.stopped()
         self.assertIn(publisher.STOPS["corrections"][0], body)
-        self.assertIn(f"Detail: `{why.replace('`', chr(39))}`", body)
+        why = why.replace("`", "'")
+        self.assertIn(f"Detail: `The tests fail. An AI model explains: {why}`", body)
         # The model saw the wish, the tests and the report of the last failure.
         for part in ("discount", "=== tests/", "<report>\nno\n</report>"):
             self.assertIn(part, self.prompts[-1])
@@ -1506,12 +1535,40 @@ class ProjectTests(unittest.TestCase):
                 self.assertIn(publisher.STOPS["corrections"][0], body)
                 self.assertIn("Detail: `The tests fail.`", body)
 
+    def test_used_up_budget_or_hour_does_not_change_the_reason(self):
+        late, real = [0], project.time.time
+
+        def last(folder):
+            (folder / "src/lib/shop.ts").write_bytes(b"2\n")
+            late[0] = project.SECONDS
+
+        last_edit = {"src/lib/shop.ts": "2\n"}
+        for edit, replies in ((last_edit, [project.OverBudget("full", 0)]), (last, [])):
+            with self.subTest(len(replies)):
+                self.setUp()
+                self.docker = FakeDocker(unit=[(1, "no")] * 3)
+                self.intake()
+                rounds = [{"src/lib/shop.ts": f"{n}\n"} for n in range(2)]
+                with patch.object(project.time, "time", lambda: real() + late[0]):
+                    self.assertFalse(self.work(*rounds, edit, replies=replies))
+                body = self.stopped()
+                self.assertIn(publisher.STOPS["corrections"][0], body)
+                self.assertIn("Detail: `The tests fail.`", body)
+
+    def test_long_explanation_is_cut_but_still_marked(self):
+        self.docker = FakeDocker(unit=[(1, "no")] * 3)
+        self.intake()
+        rounds = [{"src/lib/shop.ts": f"{n}\n"} for n in range(3)]
+        self.assertFalse(self.work(*rounds, replies=[{"reason": "long " * 90}]))
+        self.assertIn("Detail: `An AI model explains: long long", self.stopped())
+
     def test_change_outside_the_opened_folders_is_explained(self):
         self.intake()
         why = "This needs README.md, but you opened only src and tests."
         edits = [{"README.md": f"{n}\n"} for n in range(3)]
         self.assertFalse(self.work(*edits, replies=[{"reason": why}]))
-        self.assertIn(f"Detail: `{why}`", self.stopped())
+        told = f"README.md is outside the allowed folders. An AI model explains: {why}"
+        self.assertIn(f"Detail: `{told}`", self.stopped())
         self.assertIn("README.md is outside the allowed folders", self.prompts[-1])
 
     def test_developer_that_never_changes_anything_is_explained(self):
@@ -1520,8 +1577,8 @@ class ProjectTests(unittest.TestCase):
         self.assertFalse(self.work({}, {}, {}, replies=[{"reason": why}]))
         body = self.stopped()
         self.assertIn(publisher.STOPS["corrections"][0], body)
-        self.assertIn(f"Detail: `{why}`", body)
-        self.assertIn("did not change any file", self.prompts[-1])
+        self.assertIn(f"{project.NOTHING} An AI model explains: {why}`", body)
+        self.assertIn("Nothing differs from the approved version", self.prompts[-1])
 
     def test_same_files_again_stop_the_job(self):
         self.docker = FakeDocker(unit=[(1, "no")])
@@ -1530,7 +1587,8 @@ class ProjectTests(unittest.TestCase):
         self.assertFalse(self.work(NEW, {}, replies=[{"reason": why}]))
         body = self.stopped()
         self.assertIn(publisher.STOPS["corrections"][0], body)
-        self.assertIn(f"Detail: `{why}`", body)
+        self.assertNotIn("no corrections were left", body)  # One was left.
+        self.assertIn(f"Detail: `The tests fail. An AI model explains: {why}`", body)
 
     def test_run_without_tests_is_no_success(self):
         self.docker = FakeDocker(unit=[(0, "nothing here")] * 3)

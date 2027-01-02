@@ -106,8 +106,14 @@ input: a wrong test sends correct code back for rework. Put every check in an or
 test method: no async tests, no skips and no setUpClass or setUpModule."""
 
 
+# Signs that models like to use, and what they become in plain text.
+SIGNS = {0x20AC: "EUR", 0x2018: "'", 0x2019: "'", 0x201C: '"', 0x201D: '"'}
+SIGNS |= {0x2013: "-", 0x2014: "-", 0x2026: "...", 0xA0: " ", 0x202F: " "}
+
+
 def clean(note):
     """Reduce model text to one line that cannot leave a Markdown code span."""
+    note = note.translate(SIGNS)
     line = " ".join(note.splitlines()).replace("\t", " ").strip()
     line = re.sub(r"[^ -~]", "?", line.replace("`", "'").replace("|", "/"))
     return line if len(line) <= 300 else line[:297] + "..."

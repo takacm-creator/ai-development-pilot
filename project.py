@@ -158,7 +158,7 @@ UNSEEN = "The finished page could not be photographed."
 # What the owner reads when the developer keeps a version that failed for this reason.
 SAME = "The developer did not change anything in the open version."
 KEPT = {EXTRA: DISAGREE, UNSEEN: UNSEEN, SAME: SAME}
-NOTHING = "The developer did not change any file."
+NOTHING = "Nothing differs from the approved version."
 # The project's own tests decide here, so the wish may contradict one of them.
 UNMET = re.compile(r"The (browser )?tests (fail|did not finish in time|ran no test)\.")
 REASON = """An AI team could not fulfil the requirement of the owner of a web project. He
@@ -179,8 +179,9 @@ First check whether the requirement contradicts a test that exists in the projec
 itself, or the places that he opened. If so, say what he asks for, what the test or the
 other rule demands instead, with both values, and what he can decide. If you find no
 contradiction, say in simple words what still fails. Never guess a cause as if it were
-certain. Use at most 3 short sentences in simple English, together at most 280
-characters, without code. Reply with {{"reason": "..."}}.
+certain. Use at most 3 short sentences in simple English, together at most 220
+characters, without code. Use only plain ASCII characters and write EUR for the euro
+sign. Reply with {{"reason": "..."}}.
 """
 LEAK = """This looks like a password or key: {places}. Remove it. Read such a value from
 the environment. An example or a test can use the value "example-password".
@@ -204,7 +205,9 @@ const { BASE_URL, PAGE } = process.env, file = PAGE.replace(/\/$/, "");
 async function open(page) {
   let status = 0;  // Of the page that the window shows in the end.
   page.on("response", (answer) => {
-    if (answer.request().isNavigationRequest()) status = answer.status();
+    const asked = answer.request();  // A frame inside the page does not count.
+    if (asked.isNavigationRequest() && asked.frame() === page.mainFrame())
+      status = answer.status();
   });
   for (const name of file ? [PAGE, file, file + ".html"] : [PAGE]) {
     await page.goto(new URL(name, BASE_URL).href);
@@ -1000,7 +1003,9 @@ class Job:
 
     def question(self, role, text, picture=None):
         def call(label):
-            reply = self.ask(MODELS[role], text, self.purse, label, picture)
+            reply = self.ask(
+                MODELS[role], text, self.purse, label, picture, until=self.deadline
+            )
             return reply.data, reply.cost
 
         return self.pay(role, call, 2 * RESERVE)
@@ -1035,7 +1040,8 @@ class Job:
 
             def work(label, text=prompt + more):
                 return None, patient(
-                    lambda: self.agent(text, copy, workshop, self.purse, label)
+                    lambda: self.agent(text, copy, workshop, self.purse, label),
+                    self.deadline,
                 )
 
             self.pay("developer", work, AGENT_RESERVE)
@@ -1072,15 +1078,21 @@ class Job:
     def reason(self, note, report):
         """Let a model explain a stop to the owner. Without an answer, keep the note."""
         text = {"spec": self.job["spec"], "paths": ", ".join(self.job["paths"])}
-        tests = [path for path in self.files if publisher.TESTS.search(path)]
+        # The open version of a correction can have tests of its own.
+        tests = [path for path in self.start if publisher.TESTS.search(path)]
         try:
-            text = fill(REASON, self.files, tests, report=tail(report, 3000), **text)
+            text = fill(REASON, self.start, tests, report=tail(report, 3000), **text)
             reason = self.question("review", text).get("reason")
         except Stop as stop:
             self.say(f"no explanation: {stop.why} {stop.log}")
             return clean(note)
         self.say(f"explanation: {json.dumps(reason)[:1000]}")
-        return (clean(reason) if isinstance(reason, str) else "") or clean(note)
+        reason = clean(reason) if isinstance(reason, str) else ""
+        if not reason:
+            return clean(note)
+        told = f"An AI model explains: {reason}"
+        whole = f"{clean(note).rstrip('.')}. {told}"
+        return whole if len(whole) <= 300 else clean(told)
 
     def leaks(self, files):
         """Search files for passwords, each time in a folder of its own."""
@@ -1345,11 +1357,19 @@ class Job:
             }
         text = LOOK.format(picture=picture, spec=spec, view=view, page=page, **text)
         codes = {"code": mark} | ({"before": old[1]} if old else {})
+        seen = []  # Answers of a model that saw at least the finished page.
         for _ in range(2):
             reply = self.question("look", text, picture)
             self.say(f"look {picture.name} {page}: {json.dumps(reply)[:1000]}")
             if all(re.sub(r"\D", "", str(reply.get(k))) == codes[k] for k in codes):
                 return self.verdict("look", reply)
+            if old and re.sub(r"\D", "", str(reply.get("code"))) == mark:
+                seen.append(reply)
+        for reply in seen:
+            if reply.get("verdict") == "block":
+                return self.verdict("look", reply)
+        if seen:  # It can judge the finished page without the earlier one.
+            return self.glance(picture, mark, view, page, None)
         # The codes are only in the pictures, so this model has not seen them.
         raise Stop("unusable", log="look: the check code is wrong")
 

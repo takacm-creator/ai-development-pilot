@@ -102,7 +102,7 @@ STOPS = {
         ),
     ),
     "corrections": (
-        "The checks kept finding mistakes until no corrections were left.",
+        "The checks still found mistakes in the last version.",
         RETRY,
     ),
     "forbidden": (
@@ -795,7 +795,9 @@ def places(path):
 
 def allowed(job, changes):
     """Check a set of changes against the owner's issue. None deletes a file."""
-    require(isinstance(changes, dict) and 1 <= len(changes) <= 40, "1 to 40 files")
+    require(isinstance(changes, dict) and changes, "there is no change")
+    count = len(changes)
+    require(count <= 40, f"the change has {count} files, and 40 are allowed")
     size, taken = 0, {}
     for path in job["files"]:
         taken |= {name.lower(): (name, kind) for name, kind in places(path)}
@@ -1150,7 +1152,7 @@ The page shows exactly the files of this pull request. It disappears after the m
 
 {doubts}
 
-Tests and AI checks can miss a mistake. The AI saw only the beginning and the end of the start page and of at most two pages whose own files were changed, without clicking anything. It compared them with the page before the change, if there was one, and it does not judge taste. No human has looked at the page yet.
+Tests and AI checks can miss a mistake. The AI saw only the beginning and the end of the start page and of at most two pages whose own files were changed, without clicking anything. It compared them with the page before the change where it could read a picture of it, and it does not judge taste. No human has looked at the page yet.
 
 ## Your decision
 
