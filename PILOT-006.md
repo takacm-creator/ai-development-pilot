@@ -130,6 +130,13 @@ Live jobs on 29 December 2026, with the lamp shop and without GitHub: a discount
 
 `bench_safety.py` tries the password search and the package check on planted examples with the real programs. Run it after a change of the rules or of a program version. Alone, Gitleaks 8.30.1 found 14 of 18 planted passwords and Betterleaks 2.0.3 also 14, with one false alarm; a comment in a file could switch Betterleaks off.
 
+## Orders from a project agent
+
+A project agent, first `web-dev` in the account `assistant`, prepares orders and reports on them. It has no access to GitHub and cannot start a job.
+
+- `pilot-order check FILE` (`order.py`) applies the publisher's own rules to a text and prints a link to the filled-in issue. The owner creates the issue and adds the label.
+- `pilot-order status [NUMBER]` prints the state of an order. The publisher keeps one file per issue in `/srv/pilot/webapp/status`, which `assistant` can only read: `order` is `accepted` (the worker has it or will take it), `waiting` behind another order, `not accepted`, `answered`, or `closed` (also without its label). `reason` explains `waiting` and `not accepted`. `answer` holds the result, `ready` or `stopped`, and the whole text that the owner sees on GitHub. It is also in the publisher's receipt, so a state that could not be written is repaired in the next run. Orders answered before this version have only the address.
+
 ## Models of project jobs
 
 The owner chose them on 2 January 2027. DeepSeek V4.1 Flash 1214 writes, Mistral 5 Flash writes the extra tests and looks at the pictures, GPT-6.3 Astra reviews the finished change, and Claude Haiku 5.5 explains a stop. The module jobs of the pilot keep the models in `live.py` and their limit of US$0.40.
