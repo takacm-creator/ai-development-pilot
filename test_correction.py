@@ -222,6 +222,16 @@ class CorrectionTests(unittest.TestCase):
         self.assertTrue(self.correct(BETTER, wish="Change: Use green, please."))
         self.assertNotEqual(self.head(), self.first)
 
+    def test_explanation_knows_the_tests_of_the_open_version(self):
+        self.docker = shop.FakeDocker(unit=[(1, "no")] * 3)
+        self.github.say(WISH)
+        self.intake()
+        rounds = [{"src/lib/shop.ts": f"{n}\n"} for n in range(3)]
+        self.assertFalse(self.work(*rounds, replies=[{"reason": "It is \u20ac5."}]))
+        self.assertIn("=== tests/unit/new.test.ts", self.prompts[-1])
+        self.assertEqual(self.deliver(), 0, self.said)
+        self.assertIn("An AI model explains: It is EUR5.`", self.answers()[-1])
+
     def test_every_advice_fits_a_correction(self):
         job = {"issue": 5, "base": "b", "spec": "s", "pull": 6, "head": "h"}
         for why in set(publisher.STOPS) - {"table", "expected", "forbidden"}:

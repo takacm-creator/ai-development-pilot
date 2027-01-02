@@ -107,6 +107,14 @@ class AskTests(unittest.TestCase):
         self.fails(2470, 4940, {"text": "[1]"})
         self.assertEqual(len((self.dir / "calls").read_text().splitlines()), 4)
 
+    def test_no_retry_for_text_after_the_deadline(self):
+        (self.dir / "plan").write_text(json.dumps([{"text": "Sure!"}, {}]))
+        with self.assertRaises(models.ModelError) as caught:
+            until = models.time.time()
+            models.ask("lab/model", "question", self.purse, "10:qa", until=until)
+        self.assertEqual(caught.exception.cost, 1235)
+        self.assertEqual(self.purse.spent(), 1235)
+
     def test_untrusted_report_keeps_the_reservation(self):
         bad = [{"silent": True}]
         for value in (None, 0, -1, "1", True):
@@ -147,6 +155,17 @@ class AskTests(unittest.TestCase):
             self.fails(0, 0, {"report": BUSY, "exit": 2})
         calls = (self.dir / "calls").read_text().splitlines()
         self.assertEqual(len(calls), len(models.WAITS) + 1)
+
+    def test_busy_provider_is_not_awaited_beyond_the_deadline(self):
+        (self.dir / "plan").write_text(json.dumps([{"report": BUSY, "exit": 2}]))
+        with (
+            patch.object(models.time, "sleep") as sleep,
+            self.assertRaises(models.Busy),
+        ):
+            until = models.time.time() + 50
+            models.ask("lab/model", "question", self.purse, "10:qa", until=until)
+        self.assertEqual(self.waits(sleep), [30])
+        self.assertEqual(self.purse.spent(), 0)
 
     def test_only_a_proven_refusal_is_free(self):
         doubtful = (

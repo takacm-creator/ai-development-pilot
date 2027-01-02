@@ -55,6 +55,7 @@ new IntersectionObserver((all) => all.forEach((one) =>
     "/wait/": HEAD + LONG,
     "/clock/": f'{HEAD}<meta http-equiv="refresh" content="60">{LONG}',
     "/file.html": HEAD + LONG,
+    "/frame/": HEAD + LONG + '<iframe src="/none/"></iframe>',
     "/noise/": HEAD + "".join(NOISE % (n, n, n) for n in range(3)),
 }
 # Return the colour at some points of a picture, and its check code as raw points.
@@ -192,6 +193,9 @@ class ShotsTests(unittest.TestCase):
         self.assertEqual(self.shoot("/none/"), [])
         self.assertEqual(self.code, 1)
         self.assertIn(b"FAILED /none/ answers 404", self.log)
+
+    def test_missing_page_in_a_frame_is_not_the_page_itself(self):
+        self.assertEqual(len(self.shoot("/frame/")), 2, self.log)
 
     def test_every_picture_shows_its_own_code(self):
         same = [sheet["code"] for sheet in self.read(self.shoot("/long/", "1111,1111"))]

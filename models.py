@@ -125,12 +125,14 @@ def refused(usage):
         return False
 
 
-def patient(call):
-    """Repeat a call while the provider is busy, but not for ever."""
+def patient(call, until=math.inf):
+    """Repeat a call while the provider is busy, but not beyond a point in time."""
     for seconds in WAITS:
         try:
             return call()
         except Busy:
+            if time.time() + seconds >= until:
+                raise
             time.sleep(seconds)
     return call()
 
@@ -207,15 +209,19 @@ def once(model, prompt, purse, label, picture=None):
     return parse(result.stdout.decode(errors="replace")), cost
 
 
-def ask(model, prompt, purse, label, picture=None):
+def ask(model, prompt, purse, label, picture=None, until=math.inf):
     """Return one JSON object. Every attempt is charged to the purse.
 
     With a picture, the prompt must tell the model to open it with vision_analyze.
     """
     began, total = time.monotonic(), 0
-    for _ in range(ATTEMPTS):
+    for attempt in range(ATTEMPTS):
+        if attempt and time.time() >= until:
+            break
         try:
-            data, cost = patient(lambda: once(model, prompt, purse, label, picture))
+            data, cost = patient(
+                lambda: once(model, prompt, purse, label, picture), until
+            )
         except ModelError as error:
             error.cost = None if error.cost is None else total + error.cost
             raise
