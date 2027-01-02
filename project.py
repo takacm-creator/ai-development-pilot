@@ -158,6 +158,30 @@ UNSEEN = "The finished page could not be photographed."
 # What the owner reads when the developer keeps a version that failed for this reason.
 SAME = "The developer did not change anything in the open version."
 KEPT = {EXTRA: DISAGREE, UNSEEN: UNSEEN, SAME: SAME}
+NOTHING = "The developer did not change any file."
+# The project's own tests decide here, so the wish may contradict one of them.
+UNMET = re.compile(r"The (browser )?tests (fail|did not finish in time|ran no test)\.")
+REASON = """An AI team could not fulfil the requirement of the owner of a web project. He
+cannot read code. Tell him why, so that he can correct his requirement.
+
+<requirement>
+{spec}
+</requirement>
+He opened only these places for changes: {paths}
+<report>
+{report}
+</report>
+<project>
+{sources}
+</project>
+
+First check whether the requirement contradicts a test that exists in the project, or
+itself, or the places that he opened. If so, say what he asks for, what the test or the
+other rule demands instead, with both values, and what he can decide. If you find no
+contradiction, say in simple words what still fails. Never guess a cause as if it were
+certain. Use at most 3 short sentences in simple English, together at most 280
+characters, without code. Reply with {{"reason": "..."}}.
+"""
 LEAK = """This looks like a password or key: {places}. Remove it. Read such a value from
 the environment. An example or a test can use the value "example-password".
 """
@@ -441,6 +465,7 @@ def collect(job, folder, files):
                 changes[path] = found[path].decode()
             except UnicodeError as error:
                 raise Refused(f"{clean(path)} is not text") from error
+    require(changes, NOTHING)
     return allowed(job, changes)
 
 
@@ -1004,7 +1029,7 @@ class Job:
             prompt += CORRECT
         report, why, note, failed = "", "", "", {}
         if "start" in self.job:
-            failed[tree_hash(self.start)] = "unusable", SAME
+            failed[tree_hash(self.start)] = "unusable", SAME, ""
         while True:
             more = AGAIN.format(report=report) if report else ""
 
@@ -1021,21 +1046,41 @@ class Job:
                 files = merged(self.files, changes)
                 tree = tree_hash(files)
                 if tree in failed:
-                    why, note = failed[tree]  # Of this version, not of the last one.
+                    # Of this version, not of the last one.
+                    why, note, report = failed[tree]
                     if why in ("doubt", "look"):
                         raise Stop(why, clean(note))  # The developer sees no mistake.
+                    if UNMET.fullmatch(note):
+                        raise Stop("corrections", self.reason(note, report))
                     unsure = KEPT.get(note, "")
                     raise Stop("unusable", unsure, "the same files failed before")
                 why, note, report = self.judge(files, changes)
+                unmet = bool(UNMET.fullmatch(note))
             except Refused as error:
                 why, note, report = "corrections", str(error), str(error)
+                unmet = True
             if not report:
                 return self.result(tree, changes)
             self.say(f"round {self.corrections}: {note}\n{report}")
-            failed[tree or uuid.uuid4().hex] = why, note
+            failed[tree or uuid.uuid4().hex] = why, note, report
             if self.corrections == 2:
+                if unmet:
+                    raise Stop(why, self.reason(note, report))
                 raise Stop(why, clean(note))
             self.corrections += 1
+
+    def reason(self, note, report):
+        """Let a model explain a stop to the owner. Without an answer, keep the note."""
+        text = {"spec": self.job["spec"], "paths": ", ".join(self.job["paths"])}
+        tests = [path for path in self.files if publisher.TESTS.search(path)]
+        try:
+            text = fill(REASON, self.files, tests, report=tail(report, 3000), **text)
+            reason = self.question("review", text).get("reason")
+        except Stop as stop:
+            self.say(f"no explanation: {stop.why} {stop.log}")
+            return clean(note)
+        self.say(f"explanation: {json.dumps(reason)[:1000]}")
+        return (clean(reason) if isinstance(reason, str) else "") or clean(note)
 
     def leaks(self, files):
         """Search files for passwords, each time in a folder of its own."""

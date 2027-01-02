@@ -254,7 +254,8 @@ class ProjectTests(unittest.TestCase):
                 self.look_prompts.append(prompt)
                 look = self.looks.pop(0) if self.looks else PASS
                 mark = self.docker.marks[0]
-                self.assertNotIn(mark, prompt.replace(str(picture), ""))
+                # A path can contain the same digits by chance.
+                self.assertNotIn(mark, re.sub(r"\S+\.jpg", "", prompt))
                 if "code" not in look:
                     self.docker.marks.pop(0)
                 usual = {"code": mark}
@@ -1483,22 +1484,59 @@ class ProjectTests(unittest.TestCase):
         self.docker = FakeDocker(unit=[(1, "no")] * 3)
         self.intake()
         rounds = [{"src/lib/shop.ts": f"{n}\n"} for n in range(3)]
-        self.assertFalse(self.work(*rounds, replies=()))
+        why = "You want whole euros. The test `shop` expects cents."
+        self.assertFalse(self.work(*rounds, replies=[{"reason": why}]))
         body = self.stopped()
         self.assertIn(publisher.STOPS["corrections"][0], body)
-        self.assertIn("Detail: `The tests fail.`", body)
+        self.assertIn(f"Detail: `{why.replace('`', chr(39))}`", body)
+        # The model saw the wish, the tests and the report of the last failure.
+        for part in ("discount", "=== tests/", "<report>\nno\n</report>"):
+            self.assertIn(part, self.prompts[-1])
+
+    def test_stopped_job_without_a_usable_reason_keeps_the_short_note(self):
+        fault = ModelError("no answer", 0)
+        for reply in ({}, {"reason": ""}, {"reason": ["x"]}, {"reason": " \n"}, fault):
+            with self.subTest(reply):
+                self.setUp()
+                self.docker = FakeDocker(unit=[(1, "no")] * 3)
+                self.intake()
+                rounds = [{"src/lib/shop.ts": f"{n}\n"} for n in range(3)]
+                self.assertFalse(self.work(*rounds, replies=[reply]))
+                body = self.stopped()
+                self.assertIn(publisher.STOPS["corrections"][0], body)
+                self.assertIn("Detail: `The tests fail.`", body)
+
+    def test_change_outside_the_opened_folders_is_explained(self):
+        self.intake()
+        why = "This needs README.md, but you opened only src and tests."
+        edits = [{"README.md": f"{n}\n"} for n in range(3)]
+        self.assertFalse(self.work(*edits, replies=[{"reason": why}]))
+        self.assertIn(f"Detail: `{why}`", self.stopped())
+        self.assertIn("README.md is outside the allowed folders", self.prompts[-1])
+
+    def test_developer_that_never_changes_anything_is_explained(self):
+        self.intake()
+        why = "The wish contradicts a test that must stay."
+        self.assertFalse(self.work({}, {}, {}, replies=[{"reason": why}]))
+        body = self.stopped()
+        self.assertIn(publisher.STOPS["corrections"][0], body)
+        self.assertIn(f"Detail: `{why}`", body)
+        self.assertIn("did not change any file", self.prompts[-1])
 
     def test_same_files_again_stop_the_job(self):
         self.docker = FakeDocker(unit=[(1, "no")])
         self.intake()
-        self.assertFalse(self.work(NEW, {}, replies=()))
-        self.assertIn(publisher.STOPS["unusable"][0], self.stopped())
+        why = "The wish contradicts a test that must stay."
+        self.assertFalse(self.work(NEW, {}, replies=[{"reason": why}]))
+        body = self.stopped()
+        self.assertIn(publisher.STOPS["corrections"][0], body)
+        self.assertIn(f"Detail: `{why}`", body)
 
     def test_run_without_tests_is_no_success(self):
         self.docker = FakeDocker(unit=[(0, "nothing here")] * 3)
         self.intake()
         rounds = [{"src/lib/shop.ts": f"{n}\n"} for n in range(3)]
-        self.assertFalse(self.work(*rounds, replies=()))
+        self.assertFalse(self.work(*rounds, replies=[{}]))
         self.assertIn("ran no test", self.stopped())
 
     def test_tester_may_correct_its_own_test(self):
@@ -1530,11 +1568,14 @@ class ProjectTests(unittest.TestCase):
         self.docker = FakeDocker(unit=[(1, "no"), (0, NODE.format(4)), (1, "FOUND IT")])
         self.intake()
         second = {"src/lib/shop.ts": "export const a = 3;\n"}
-        replies = [WRITTEN, WRITTEN | {"verdict": "code"}]
+        replies = [WRITTEN, WRITTEN | {"verdict": "code"}, {}]
         self.assertFalse(self.work(NEW, second, NEW, replies=replies))
         body = self.stopped()
-        self.assertIn(publisher.STOPS["unusable"][0], body)
+        self.assertIn(publisher.STOPS["corrections"][0], body)
+        self.assertIn("Detail: `The tests fail.`", body)
         self.assertNotIn(project.DISAGREE, body)
+        # The explanation is about this version, too.
+        self.assertIn("<report>\nno\n</report>", self.prompts[-1])
 
     def test_mistake_found_by_the_tester_goes_back(self):
         self.docker = FakeDocker(unit=[(0, NODE.format(4)), (1, "FOUND IT")])
