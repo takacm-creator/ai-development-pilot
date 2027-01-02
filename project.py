@@ -157,7 +157,7 @@ DISAGREE = "The developer kept the code although an extra test of the second AI 
 UNSEEN = "The finished page could not be photographed."
 # What the owner reads when the developer keeps a version that failed for this reason.
 SAME = "The developer did not change anything in the open version."
-KEPT = {EXTRA: DISAGREE, UNSEEN: UNSEEN, SAME: SAME}
+KEPT = {EXTRA: DISAGREE, SAME: SAME}
 NOTHING = "Nothing differs from the approved version."
 # The project's own tests decide here, so the wish may contradict one of them.
 UNMET = re.compile(r"The (browser )?tests (fail|did not finish in time|ran no test)\.")
@@ -193,13 +193,42 @@ Use the installed packages or write the code yourself.
 PAGE = re.compile(
     r"src/pages/((?:[a-z0-9][\w-]*/)*[a-z0-9][\w-]*)\.(?:astro|html|md)", re.IGNORECASE
 )
+# The owner can add this program to his project. It signs in before every picture. Files
+# whose name starts with a dot are out of reach for the AI models.
+SIGN_IN = ".design-check.mjs"
+LOCKED = "The sign-in for the design check does not work."
 MORE_PAGES = 2  # Besides the start page. Each page means one or two paid questions.
 # A page on a desktop and on a phone, side by side in one picture. It is at most 1568
 # pixels wide, because Hermes makes larger ones smaller. If the page can scroll on one of
 # them, a second picture shows its end. test_shots.py runs this in a real browser.
 SHOTS = r"""
 const { chromium } = require("@playwright/test");
-const { BASE_URL, PAGE } = process.env, file = PAGE.replace(/\/$/, "");
+const { BASE_URL, PAGE, SIGN_IN } = process.env, file = PAGE.replace(/\/$/, "");
+
+// Run the owner's program. It can name an element that only a signed-in visitor sees.
+async function signIn(page) {
+  if (!SIGN_IN) return "";
+  let clock;
+  const late = new Promise((_, stop) => {
+    clock = setTimeout(() => stop(new Error("takes too long")), 25_000);
+  });
+  try {
+    const program = await import("data:text/javascript;base64," + SIGN_IN);
+    const work = program.default(page, { page: PAGE, address: BASE_URL });
+    const inside = (await Promise.race([work, late])) ?? "";
+    if (typeof inside !== "string") throw new Error("returns no text");
+    return inside;
+  } catch (error) {
+    throw new Error("SIGN_IN " + (error?.message ?? error));
+  } finally {
+    clearTimeout(clock);
+  }
+}
+// An error in the owner's program that nothing waits for.
+process.on("unhandledRejection", (error) => {
+  console.log("FAILED SIGN_IN " + (error?.message ?? error));
+  process.exit(1);
+});
 
 // Open the page, whatever address this build gives it, and wait for a redirect page.
 async function open(page) {
@@ -252,7 +281,13 @@ async function finish(page) {
     { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true },
   ]) {
     const page = await browser.newPage(options);
+    const inside = await signIn(page);
     await open(page);
+    if (inside)
+      await page.locator(inside).filter({ visible: true }).first()
+        .waitFor({ timeout: 10_000 }).catch(() => {
+          throw new Error(`${PAGE} does not show ${inside}`);
+        });
     views[0].push((await page.screenshot()).toString("base64"));
     if (await finish(page)) scrolled = true;
     views[1].push((await page.screenshot()).toString("base64"));
@@ -592,7 +627,7 @@ WORKDIR {WORK}
                 return 1, "The website did not start or does not answer on port 8080."
             return self._test("browser", more, 600)
 
-    def picture(self, marks, page):
+    def picture(self, marks, page, sign_in=b""):
         """Photograph one page. Return one or two JPEGs, or none and the output.
 
         The second one shows the end of the page, if it can scroll.
@@ -601,8 +636,9 @@ WORKDIR {WORK}
         with self._site() as more:
             if more:
                 more += ["--env", f"CODES={','.join(marks)}", "--env", f"PAGE={page}"]
+                more += ["--env", f"SIGN_IN={base64.b64encode(sign_in).decode()}"]
                 program = ["node", "--input-type=commonjs", "-e", SHOTS]
-                code, log = self._test("browser", more, 120, program)
+                code, log = self._test("browser", more, 180, program)
         found = re.findall(r"^SHEET ([A-Za-z0-9+/=]+)$", log, re.MULTILINE)
         if code or not 1 <= len(found) <= len(marks):
             # Never send the data of a picture that was cut off to the developer.
@@ -923,9 +959,9 @@ def fill(template, files, first, **text):
     return JSON_ONLY + template.format(sources=sources(files, first, room), **text)
 
 
-def pages(files, changes):
-    """The start page and the pages that a change adds or edits, new ones first."""
-    found = []
+def pages(files, changes, named=()):
+    """The start page, the named pages and those that a change adds or edits."""
+    found = [page for page in named if page != "/"]
     for path in sorted(changes, key=lambda path: (path in files, path)):
         name = PAGE.fullmatch(path)
         if name and changes[path] is not None:
@@ -933,7 +969,13 @@ def pages(files, changes):
             words = words[:-1] if words[-1] == "index" else words
             if words and words[-1] not in ("404", "500"):
                 found.append("/" + "/".join(words) + "/")
-    return ["/", *found[:MORE_PAGES]]
+    return ["/", *list(dict.fromkeys(found))[:MORE_PAGES]]
+
+
+def readable(reply):
+    """Tell whether the remarks of a model are a list of texts."""
+    notes = reply.get("notes")
+    return isinstance(notes, list) and all(isinstance(n, str) for n in notes)
 
 
 def difference(files, changes):
@@ -964,6 +1006,8 @@ class Job:
         self.files = originals(job)
         # For a correction, the developer starts from the open pull request.
         self.start = merged(self.files, job.get("start", {}))
+        self.named = job.get("look", [])
+        self.sign_in = self.files.get(SIGN_IN, ("", b""))[1]
         self.spent, self.corrections, self.log = 0, 0, []
         self.deadline = time.time() + SECONDS
         self.before, self.counts, self.notes = {}, {}, []
@@ -1023,7 +1067,8 @@ class Job:
         if fault:
             note = f"Before any change: {fault}"
             raise Stop("fault", note, report)
-        self.remember("/")
+        for page in pages(self.files, {}, self.named):
+            self.remember(page)
         workshop = self.docker.workshop()
         copy = self.directory / "copy"
         lay_out(copy, self.start)
@@ -1058,7 +1103,7 @@ class Job:
                         raise Stop(why, clean(note))  # The developer sees no mistake.
                     if UNMET.fullmatch(note):
                         raise Stop("corrections", self.reason(note, report))
-                    unsure = KEPT.get(note, "")
+                    unsure = clean(note) if UNSEEN in note else KEPT.get(note, "")
                     raise Stop("unusable", unsure, "the same files failed before")
                 why, note, report = self.judge(files, changes)
                 unmet = bool(UNMET.fullmatch(note))
@@ -1215,7 +1260,7 @@ class Job:
         self.counts |= {
             f"{name}_before": self.before[name] for name in ("tests", "browser")
         }
-        why, note, report = self.look(pages(self.files, changes))
+        why, note, report = self.look(pages(self.files, changes, self.named))
         if report:
             return why, note, report
         report = self.qa(files, changes)
@@ -1287,15 +1332,26 @@ class Job:
         """Return up to two pictures of a page with their check codes, or the output."""
         numbers = secrets.SystemRandom().sample(range(1000, 10_000), 2)
         marks = [str(number) for number in numbers]
-        shots, log = self.docker.picture(marks, page)
+        shots, log = self.docker.picture(marks, page, self.sign_in)
         if not shots:
             # Once can be an accident, and the developer would get the blame.
-            shots, log = self.docker.picture(marks, page)
+            shots, log = self.docker.picture(marks, page, self.sign_in)
         return list(zip(shots, marks, strict=False)), log
 
-    def remember(self, page):
-        """Photograph an approved page, so that the model can compare."""
+    def remember(self, page, paid=False):
+        """Photograph an approved page, so that the model can compare.
+
+        Before anything is `paid`, a page that cannot be seen stops the job. Later the
+        developer may just be repairing it, so only a failed sign-in does.
+        """
+        if len(self.sign_in) > 60_000:  # It must fit into one setting of Docker.
+            raise Stop("fault", LOCKED, f"{SIGN_IN} is too large")
         shots, log = self.photograph(page)
+        # No AI changed anything here, and only a page that is new can be missing.
+        new = page != "/" and f"{page} answers 404" in log
+        broken = "FAILED SIGN_IN" in log or not (paid or new)
+        if not shots and self.sign_in and broken:
+            raise Stop("fault", clean(f"Page {page}: {LOCKED}"), tail(log))
         if not shots:
             self.say(f"no picture of {page} before the change: {tail(log, 500)}")
         self.old[page] = []
@@ -1308,13 +1364,12 @@ class Job:
         """Photograph the approved version of the pages that this change edits."""
         edited = {path: text for path, text in changes.items() if path in self.files}
         there = pages(self.files, edited)
-        missing = [
-            p for p in pages(self.files, changes) if p in there and p not in self.old
-        ]
+        found = pages(self.files, changes, self.named)
+        missing = [p for p in found if p in there and p not in self.old]
         # Nothing new is installed here: Docker still knows every step of this build.
         if missing and not self.docker.build(self.directory / "base")[0]:
             for page in missing:
-                self.remember(page)
+                self.remember(page, paid=True)
 
     def look(self, found):
         """Let a model look at the finished pages. Return the same as judge()."""
@@ -1323,7 +1378,8 @@ class Job:
             place = "" if page == "/" else f"Page {page}: "
             shots, log = self.photograph(page)
             if not shots:
-                return "corrections", UNSEEN, f"{place}{UNSEEN}\n{tail(log)}"
+                note = f"{place}{UNSEEN}"
+                return "corrections", note, f"{note}\n{tail(log)}"
             views, old = VIEWS if len(shots) > 1 else (WHOLE,), self.old.get(page)
             for index, ((shot, mark), view) in enumerate(
                 zip(shots, views, strict=True)
@@ -1366,7 +1422,7 @@ class Job:
             if old and re.sub(r"\D", "", str(reply.get("code"))) == mark:
                 seen.append(reply)
         for reply in seen:
-            if reply.get("verdict") == "block":
+            if reply.get("verdict") == "block" and readable(reply):
                 return self.verdict("look", reply)
         if seen:  # It can judge the finished page without the earlier one.
             return self.glance(picture, mark, view, page, None)
@@ -1375,11 +1431,9 @@ class Job:
 
     def verdict(self, role, reply):
         """Return the reason to stop, or nothing, and all remarks."""
-        notes = reply.get("notes")
-        usable = isinstance(notes, list) and all(isinstance(n, str) for n in notes)
-        if reply.get("verdict") not in ("pass", "block") or not usable:
+        if reply.get("verdict") not in ("pass", "block") or not readable(reply):
             raise Stop("unusable", log=f"{role}: no usable answer")
-        notes = [note for note in map(clean, notes) if note][:3]
+        notes = [note for note in map(clean, reply["notes"]) if note][:3]
         if reply["verdict"] == "pass":
             return "", notes
         return "; ".join(notes) or "no reason given", notes
@@ -1424,6 +1478,9 @@ def load(path):
             and all(re.fullmatch("[0-9a-f]{40}", job[key]) for key in ("base", "tree"))
             and all(not inside(place, [""]) for place in job["paths"])
             and isinstance(job["files"], dict)
+            and isinstance(job.get("look", []), list)
+            and len(job.get("look", [])) <= publisher.LOOKS
+            and all(publisher.ADDRESS.fullmatch(p) for p in job.get("look", []))
         )
     except (OSError, ValueError, KeyError, TypeError):
         return None

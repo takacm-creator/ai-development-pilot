@@ -55,9 +55,25 @@ new IntersectionObserver((all) => all.forEach((one) =>
     "/wait/": HEAD + LONG,
     "/clock/": f'{HEAD}<meta http-equiv="refresh" content="60">{LONG}',
     "/file.html": HEAD + LONG,
+    # Only who pressed the button on the other page sees the green one.
+    "/login/": HEAD + "<button onclick=\"localStorage.user = 'x'\">Sign in</button>",
+    "/private/": f"""{HEAD}<div class="red"></div><script>
+if (localStorage.user) setTimeout(() => {{
+  document.querySelector(".red").outerHTML = '<div class="green" id="inside"></div>';
+}}, 900);</script>""",
+    # The same part twice: one for a large window and one for a phone.
+    "/twice/": f"""{HEAD}<style>.green {{ display: none }}
+@media (max-width: 600px) {{ .green + .green {{ display: block }} }}
+@media (min-width: 601px) {{ .green:first-of-type {{ display: block }} }}
+</style><div class="green"></div><div class="green"></div>""",
     "/frame/": HEAD + LONG + '<iframe src="/none/"></iframe>',
     "/noise/": HEAD + "".join(NOISE % (n, n, n) for n in range(3)),
 }
+PRESS = """export default async (page, { address }) => {
+  await page.goto(new URL("/login/", address).href);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  return "#inside";
+};"""
 # Return the colour at some points of a picture, and its check code as raw points.
 READ = """
 const { chromium } = require("@playwright/test");
@@ -124,10 +140,12 @@ class ShotsTests(unittest.TestCase):
         cls.addClassCleanup(cls.server.server_close)
         cls.addClassCleanup(cls.server.shutdown)
 
-    def shoot(self, page, codes="1234,5678"):
+    def shoot(self, page, codes="1234,5678", sign_in=""):
         script = project.SHOTS.replace("chromium.launch()", LAUNCH)
+        script = script.replace("25_000", "1_500")  # Nobody wants to wait here.
         address = f"http://127.0.0.1:{self.server.server_port}"
         env = dict(os.environ, BASE_URL=address, PAGE=page, CODES=codes)
+        env["SIGN_IN"] = base64.b64encode(sign_in.encode()).decode()
         self.code, self.log = node(script, env=env)
         found = re.findall(rb"^SHEET ([A-Za-z0-9+/=]+)\r?$", self.log, re.MULTILINE)
         return [shot.decode() for shot in found]
@@ -196,6 +214,47 @@ class ShotsTests(unittest.TestCase):
 
     def test_missing_page_in_a_frame_is_not_the_page_itself(self):
         self.assertEqual(len(self.shoot("/frame/")), 2, self.log)
+
+    def test_page_behind_a_sign_in_is_photographed_inside(self):
+        (sheet,) = self.read(self.shoot("/private/"))
+        self.assert_colours(sheet, *[RED] * 4)
+        (sheet,) = self.read(self.shoot("/private/", sign_in=PRESS))
+        self.assert_colours(sheet, *[GREEN] * 4)
+
+    def test_data_in_the_browser_can_be_the_sign_in(self):
+        program = """export default async (page) => {
+          await page.addInitScript(() => { localStorage.user = "x"; });
+          return "#inside"; };"""
+        (sheet,) = self.read(self.shoot("/private/", sign_in=program))
+        self.assert_colours(sheet, *[GREEN] * 4)
+
+    def test_page_in_front_of_the_sign_in_is_not_taken_for_the_real_one(self):
+        program = 'export default async () => "#inside";'
+        self.assertEqual(self.shoot("/private/", sign_in=program), [])
+        self.assertIn(b"FAILED /private/ does not show #inside", self.log)
+        self.assertNotIn(b"SIGN_IN", self.log)
+
+    def test_visible_one_of_two_equal_parts_is_enough(self):
+        program = 'export default async () => ".green";'
+        (sheet,) = self.read(self.shoot("/twice/", sign_in=program))
+        self.assert_colours(sheet, *[GREEN] * 4)
+
+    def test_failed_sign_in_is_named(self):
+        for program in (
+            'export default async () => { throw new Error("no code"); };',
+            "export const other = 1;",
+            "this is no program",
+            "export default async () => { throw null; };",
+            "export default (page, { address }) => page.goto(address);",
+            "export default () => new Promise(() => {});",
+            (
+                "export default async () => { Promise.reject(new Error('late'));"
+                " await new Promise((done) => setTimeout(done, 300)); };"
+            ),
+        ):
+            with self.subTest(program):
+                self.assertEqual(self.shoot("/private/", sign_in=program), [])
+                self.assertIn(b"FAILED SIGN_IN ", self.log)
 
     def test_every_picture_shows_its_own_code(self):
         same = [sheet["code"] for sheet in self.read(self.shoot("/long/", "1111,1111"))]

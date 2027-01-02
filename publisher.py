@@ -203,6 +203,15 @@ TESTS = re.compile(
 )
 
 
+LOOKS = 2  # Pages that an issue can name for the design check.
+ADDRESS = re.compile(r"/([A-Za-z0-9][\w-]*/)*", re.ASCII)
+# The line that names them. Its first entry starts with a slash, or is one word with a
+# slash, which is probably a mistyped address. Anything else is an ordinary sentence.
+NAMED = re.compile(
+    r"^Look at:(?= *`?/| *[^\s,]*/[^\s,]* *(?:,|$)) *(.*?) *$\n?", re.MULTILINE
+)
+
+
 class Refused(ValueError):
     """The issue or result does not meet the rules, so nothing is published."""
 
@@ -359,6 +368,21 @@ def inside(path, places):
     return any(path == place or path.startswith(f"{place}/") for place in places)
 
 
+def looked_at(spec):
+    """Read which pages the owner names for the design check. He may name none."""
+    lines = NAMED.findall(spec)
+    require(len(lines) <= 1, "the issue has at most one line 'Look at: /page'")
+    found = []
+    for part in lines[0].split(",") if lines else ():
+        place = part.strip(" `")
+        address = place.rstrip("/") + "/"
+        usable = place and ADDRESS.fullmatch(address)
+        require(usable, "a page after 'Look at:' is not usable")
+        found.append(address)
+    require(len(found) <= LOOKS, f"'Look at:' names at most {LOOKS} pages")
+    return found
+
+
 def scope(issue):
     """Read which folders or files of the project the owner opens for this issue."""
     spec = wording(issue)
@@ -369,7 +393,8 @@ def scope(issue):
         usable = re.fullmatch(f"{PART}(/{PART})*", place)
         require(usable, "a folder after 'May change:' is not usable")
         require(not GUARDED.search(place), f"{place} is protected")
-    return {"paths": places, "spec": spec}
+    look = looked_at(spec)
+    return {"paths": places, "spec": spec} | ({"look": look} if look else {})
 
 
 def own(github, pull):
@@ -1047,7 +1072,8 @@ All checks were made on these exact files (candidate `{result["candidate"][:12]}
 
 def describe_change(job, result):
     """The same idea for a project: what was asked, what changed, what was checked."""
-    asked = re.sub(r"(?m)^May change:.*\n?", "", job["spec"]).strip()
+    asked = re.sub(r"(?m)^May change:.*\n?", "", job["spec"])
+    asked = NAMED.sub("", asked).strip()
     quoted = "\n".join(f"> {line}".rstrip() for line in asked.split("\n"))
     rows, touched = [], []
     for path, source in sorted(result["changes"].items()):
@@ -1152,7 +1178,7 @@ The page shows exactly the files of this pull request. It disappears after the m
 
 {doubts}
 
-Tests and AI checks can miss a mistake. The AI saw only the beginning and the end of the start page and of at most two pages whose own files were changed, without clicking anything. It compared them with the page before the change where it could read a picture of it, and it does not judge taste. No human has looked at the page yet.
+Tests and AI checks can miss a mistake. The AI saw only the beginning and the end of the start page and of at most two other pages that the issue names or whose own files were changed, without clicking anything there. It compared them with the page before the change where it could read a picture of it, and it does not judge taste. No human has looked at the page yet.
 
 ## Your decision
 

@@ -117,7 +117,7 @@ class FakeDocker:
         self.pages, self.long, self.marks = [], set(), []
         # The approved pages: their addresses, codes, and what fails.
         self.old, self.old_pages, self.old_marks, self.lost = False, [], [], set()
-        self.shown, self.stopped = [], 0
+        self.shown, self.stopped, self.sign_ins = [], 0, []
         self.places, self.weak, self.searched = [], [], []
         self.first = {"unit": NODE.format(4), "browser": PLAY.format(4)}
 
@@ -167,7 +167,8 @@ class FakeDocker:
     def workshop(self):
         return "workshop"
 
-    def picture(self, marks, page):
+    def picture(self, marks, page, sign_in=b""):
+        self.sign_ins.append(sign_in)
         if not self.old:
             return self.shoot(marks, page)
         self.old_pages.append(page)
@@ -718,19 +719,21 @@ class ProjectTests(unittest.TestCase):
         def run(words, payload=b"", name="none", seconds=120):
             calls.append(words)
             if "node" in words:
+                self.assertGreater(seconds, 2 * 60)  # Two sign-ins take time.
                 return 0, "noise\nSHEET " + base64.b64encode(b"jpeg").decode() + "\n"
             return 0, ""
 
         with patch.object(project, "ready"):
             docker = project.Docker("pilot-5-a")
         with patch.object(docker, "_run", run):
-            shots = docker.picture(["1234", "5678"], "/order/")
+            shots = docker.picture(["1234", "5678"], "/order/", b"sign in")
             self.assertEqual(shots, ([b"jpeg"], ""))
             (shot,) = [words for words in calls if "node" in words]
             self.assertIn("pilot-5-a-browser", shot)
             self.assertIn("BASE_URL=http://pilot-5-a-site:8080", shot)
             self.assertIn("CODES=1234,5678", shot)
             self.assertIn("PAGE=/order/", shot)
+            self.assertIn("SIGN_IN=c2lnbiBpbg==", shot)
             self.assertIn(["network", "create", "--internal", "pilot-5-a-net"], calls)
             self.assertEqual(calls[-1], ["network", "rm", "pilot-5-a-net"])
         for answer in (
@@ -888,7 +891,8 @@ class ProjectTests(unittest.TestCase):
         bad = {"verdict": "block", "notes": ["The bar covers the price."]}
         bad |= {"before": "12"}
         fixed = {"src/lib/shop.ts": "export const a = 3;\n"}
-        for looks in ([bad, bad], [bad, good], [good, bad]):
+        odd = bad | {"notes": "The bar"}  # Not a list, so nobody can use it.
+        for looks in ([bad, bad], [bad, good], [good, bad], [odd, bad]):
             with self.subTest([look["verdict"] for look in looks]):
                 self.setUp()
                 self.looks = [dict(look) for look in looks]
@@ -1117,6 +1121,193 @@ class ProjectTests(unittest.TestCase):
         body = "Text\r\n\r\nMay change: `src/`, tests/unit/a.test.ts\r\n"
         found = publisher.scope({"title": "T", "body": body})
         self.assertEqual(found["paths"], ["src", "tests/unit/a.test.ts"])
+
+    def test_line_with_pages_is_checked(self):
+        for line, reason in (
+            ("Look at: /a\nLook at: /b", "at most one line"),
+            ("Look at: /a, /b, /c", "at most 2 pages"),
+            ("Look at: app/setup", "not usable"),
+            ("Look at: https://example.com/", "not usable"),
+            ("Look at: //example.com/", "not usable"),
+            ("Look at: /a/../b", "not usable"),
+            ("Look at: /a?b=c", "not usable"),
+            ("Look at: /a, ", "not usable"),
+        ):
+            issue = {"title": "T", "body": f"Text\n\nMay change: src\n{line}\n"}
+            with self.subTest(line), self.assertRaisesRegex(Refused, reason):
+                publisher.scope(issue)
+        issue["body"] = "May change: src\r\nLook at: `/app/Setup`, /en/app/\r\n"
+        self.assertEqual(publisher.scope(issue)["look"], ["/app/Setup/", "/en/app/"])
+        for line in ("", "Look at: the second card.", "Look at: the red/green card."):
+            issue["body"] = f"May change: a\n{line}"
+            self.assertNotIn("look", publisher.scope(issue))
+
+    def test_ordinary_sentence_stays_in_the_pull_request(self):
+        self.github.issues[5]["body"] = f"{BODY}Look at: the red/green card.\r\n"
+        self.intake()
+        self.assertTrue(self.work(NEW))
+        self.assertEqual(self.deliver(), 0, self.said)
+        body = next(d["body"] for p, d in self.github.posts if p == "pulls")
+        self.assertIn("Look at: the red/green card.", body)
+
+    def name_pages(self, line):
+        self.github.issues[5]["body"] = f"{BODY}Look at: {line}\r\n"
+
+    def test_named_pages_are_looked_at_before_and_after_the_change(self):
+        self.name_pages("/app/dashboard, /app/setup")
+        self.intake()
+        self.assertTrue(self.work(NEW | {"src/pages/order.astro": "<h1>Order</h1>\n"}))
+        expected = ["/", "/app/dashboard/", "/app/setup/"]
+        self.assertEqual(self.docker.pages, expected)
+        self.assertEqual(self.docker.old_pages, expected)
+        self.assertIn("before-2-1.jpg", self.look_prompts[1])
+        self.assertEqual(self.deliver(), 0, self.said)
+        body = next(d["body"] for p, d in self.github.posts if p == "pulls")
+        self.assertNotIn("Look at:", body)
+        self.assertIn("two other pages that the issue names", body)
+
+    def test_named_page_comes_before_a_changed_one(self):
+        self.name_pages("/app/, /")
+        self.intake()
+        page = {"src/pages/order.astro": "<h1>Order</h1>\n"}
+        self.assertTrue(self.work(NEW | page))
+        self.assertEqual(self.docker.pages, ["/", "/app/", "/order/"])
+        self.assertEqual(self.docker.old_pages, ["/", "/app/"])
+
+    def test_named_page_that_is_new_is_judged_without_a_comparison(self):
+        self.name_pages("/app/")
+        self.docker.lost = {"/app/"}
+        self.intake()
+        self.assertTrue(self.work(NEW))
+        self.assertEqual(self.docker.old_pages, ["/", "/app/", "/app/"])
+        self.assertNotIn("before-", self.look_prompts[1])
+
+    def sign_in(self, text):
+        """The owner adds a program for the sign-in to his project."""
+        files = self.github.files
+        files[project.SIGN_IN] = ("100644", text)
+        self.github.packed = packed(files)
+        self.github.commits[BASE]["tree"]["sha"] = project.tree_hash(files)
+
+    def test_program_for_the_sign_in_is_used_for_every_picture(self):
+        self.sign_in(b"export default 1;\n")
+        self.intake()
+        self.assertTrue(self.work(NEW))
+        self.assertEqual(self.docker.sign_ins, [b"export default 1;\n"] * 2)
+        self.assertTrue(publisher.GUARDED.search(project.SIGN_IN))
+
+    def test_broken_sign_in_stops_the_job_before_any_ai(self):
+        for page, log in (
+            ("/", "FAILED SIGN_IN no field for the name"),
+            ("/", "FAILED / does not show #inside"),
+            ("/", "the time limit was reached"),
+            ("/", "FAILED / answers 404"),
+            ("/app/", "FAILED /app/ does not show #inside"),
+            ("/app/", "the time limit was reached"),
+        ):
+            with self.subTest(f"{page} {log}"):
+                self.setUp()
+                self.sign_in(b"export default 1;\n")
+                self.name_pages("/app/")
+                real = self.docker.picture
+                self.docker.picture = (
+                    lambda marks, place, *more, page=page, log=log, real=real: (
+                        ([], log) if place == page else real(marks, place, *more)
+                    )
+                )
+                self.intake()
+                self.assertFalse(self.work(replies=()))
+                body = self.stopped()
+                self.assertIn(publisher.STOPS["fault"][0], body)
+                self.assertIn(f"Page {page}: {project.LOCKED}", body)
+                self.assertEqual((self.prompts, self.purse.spent()), ([], 0))
+
+    def test_broken_page_can_be_repaired_in_spite_of_a_sign_in(self):
+        name = "src/pages/order.astro"
+        for log, done in (
+            ("FAILED /order/ does not show #inside", True),
+            ("FAILED SIGN_IN no field", False),
+        ):
+            with self.subTest(log):
+                self.setUp()
+                self.github.files[name] = ("100644", b"<h1>Broken</h1>\n")
+                self.sign_in(b"export default 1;\n")
+                real = self.docker.picture
+                self.docker.picture = lambda marks, page, *more, log=log, real=real: (
+                    ([], log)
+                    if self.docker.old and page == "/order/"
+                    else real(marks, page, *more)
+                )
+                self.intake()
+                replies = (WRITTEN, PASS) if done else ()
+                edit = {name: "<h1>Order</h1>\n"}
+                self.assertEqual(self.work(edit, replies=replies), done)
+                if done:
+                    self.assertEqual(self.docker.pages, ["/", "/order/"])
+                    self.assertNotIn("before-", self.look_prompts[1])
+                else:
+                    told = f"Page /order/: {project.LOCKED}"
+                    self.assertIn(told, self.stopped())
+
+    def test_new_page_behind_a_sign_in_does_not_stop_the_job(self):
+        self.sign_in(b"export default 1;\n")
+        self.name_pages("/app/")
+        real = self.docker.picture
+        self.docker.picture = lambda marks, page, *more: (
+            ([], "FAILED /app/ answers 404")
+            if self.docker.old and page == "/app/"
+            else real(marks, page, *more)
+        )
+        self.intake()
+        self.assertTrue(self.work(NEW))
+        self.assertEqual(self.docker.pages, ["/", "/app/"])
+
+    def test_owner_reads_which_page_is_missing(self):
+        rounds = [{"src/lib/shop.ts": f"{n}\n"} for n in range(3)]
+        for edits in (rounds, [NEW, {}]):
+            with self.subTest(len(edits)):
+                self.setUp()
+                self.name_pages("/app/dashbord")
+                self.docker.lost = {"/app/dashbord/"}
+                real = self.docker.shoot
+                self.docker.shoot = lambda marks, page, real=real: (
+                    real(marks, page) if page == "/" else ([], "FAILED answers 404")
+                )
+                self.intake()
+                self.looks = []
+                self.assertFalse(self.work(*edits, replies=()))
+                told = f"Page /app/dashbord/: {project.UNSEEN}"
+                self.assertIn(told, self.stopped())
+
+    def test_huge_program_for_the_sign_in_stops_the_job_before_any_ai(self):
+        self.sign_in(b"/" * 60_001)
+        self.intake()
+        self.assertFalse(self.work(replies=()))
+        self.assertIn(project.LOCKED, self.stopped())
+        self.assertEqual(self.docker.sign_ins, [])
+
+    def test_sign_in_broken_by_the_change_goes_back_to_the_developer(self):
+        self.sign_in(b"export default 1;\n")
+        real, lost = self.docker.shoot, [([], "FAILED SIGN_IN no field")] * 2
+        self.docker.shoot = lambda *words: lost.pop() if lost else real(*words)
+        self.intake()
+        fixed = {"src/lib/shop.ts": "export const a = 3;\n"}
+        self.assertTrue(self.work(NEW, fixed))
+        self.assertIn("FAILED SIGN_IN no field", self.prompts[1])
+
+    def test_job_with_unusable_pages_is_not_started(self):
+        (path,) = self.intake()
+        job = json.loads(path.read_text(encoding="utf-8"))
+        for look, usable in (
+            (["/app/"], True),
+            (["/a/", "/b/", "/c/"], False),
+            (["/a/../b/"], False),
+            ("/app/", False),
+            ([1], False),
+        ):
+            path.write_text(json.dumps(job | {"look": look}), encoding="utf-8")
+            with self.subTest(look):
+                self.assertEqual(project.load(path) is not None, usable)
 
     def test_forbidden_changes_are_refused_on_both_sides(self):
         (path,) = self.intake()
