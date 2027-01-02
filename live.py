@@ -21,7 +21,7 @@ from tasks import TASKS
 from workflow import Blocked, Controller, Revision, failed, text
 
 BASE = "69502d67f7a82131bc188713e2829cc610e0d798"
-CAP = 4_900_000  # Micro-USD for all of PILOT-006, below the owner's US$5 limit.
+CAP = 5_900_000  # Micro-USD for pilot and practice, below the owner's US$6 limit.
 BUDGET = 400_000
 # Writer, tester and reviewer come from three companies. See PILOT-006.md.
 # These names are fixed versions. Never use a "latest" name, which can change.
