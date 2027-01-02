@@ -46,8 +46,15 @@ from publisher import CHANGE_GATES, Refused, allowed, git_hash, inside, require,
 from sandbox import DOCKER, STOPPED, RunnerError, attached, ready, remove
 
 # The model for "look" was chosen with bench_look.py, see PILOT-006.md.
-MODELS = live.MODELS | {"look": "mistralai/mistral-5-flash"}
-BUDGET = 400_000  # A call starts only if its reservation still fits.
+# The owner chose the reviewer. It costs about 50 times as much as the one of the
+# pilot, so the cheap one still explains why a job stopped.
+MODELS = live.MODELS | {
+    "look": "mistralai/mistral-5-flash",
+    "review": "openai/gpt-6.3-astra",
+    "reason": live.MODELS["review"],
+}
+BUDGET = 1_500_000  # A call starts only if its reservation still fits.
+RESERVES = {"review": 400_000}  # A full question cost about 300,000. Others: RESERVE.
 SECONDS = 3600
 AGENT_SECONDS = 900
 AGENT_RESERVE = 200_000  # An agent works longer than one question.
@@ -1046,13 +1053,22 @@ class Job:
         return result
 
     def question(self, role, text, picture=None):
+        reserve = RESERVES.get(role, RESERVE)
+
         def call(label):
             reply = self.ask(
-                MODELS[role], text, self.purse, label, picture, until=self.deadline
+                MODELS[role],
+                text,
+                self.purse,
+                label,
+                picture,
+                until=self.deadline,
+                reserve=reserve,
+                fits=lambda cost: self.spent + cost + reserve <= BUDGET,
             )
             return reply.data, reply.cost
 
-        return self.pay(role, call, 2 * RESERVE)
+        return self.pay(role, call, reserve)
 
     def run(self):
         self.protect()
@@ -1127,7 +1143,7 @@ class Job:
         tests = [path for path in self.start if publisher.TESTS.search(path)]
         try:
             text = fill(REASON, self.start, tests, report=tail(report, 3000), **text)
-            reason = self.question("review", text).get("reason")
+            reason = self.question("reason", text).get("reason")
         except Stop as stop:
             self.say(f"no explanation: {stop.why} {stop.log}")
             return clean(note)

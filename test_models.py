@@ -115,6 +115,25 @@ class AskTests(unittest.TestCase):
         self.assertEqual(caught.exception.cost, 1235)
         self.assertEqual(self.purse.spent(), 1235)
 
+    def test_retry_only_if_it_still_fits(self):
+        room = []
+
+        def fits(cost):
+            room.append(cost)
+            return False
+
+        (self.dir / "plan").write_text(json.dumps([{"text": "Sure!"}, {}]))
+        with self.assertRaises(models.ModelError) as caught:
+            models.ask("lab/model", "question", self.purse, "10:qa", fits=fits)
+        self.assertEqual((caught.exception.cost, room), (1235, [1235]))
+        self.assertEqual(self.purse.spent(), 1235)
+
+    def test_expensive_model_reserves_more(self):
+        (self.dir / "plan").write_text(json.dumps([{"silent": True}]))
+        with self.assertRaises(models.ModelError):
+            models.ask("lab/model", "question", self.purse, "10:qa", reserve=250_000)
+        self.assertEqual(self.purse.spent(), 250_000)
+
     def test_untrusted_report_keeps_the_reservation(self):
         bad = [{"silent": True}]
         for value in (None, 0, -1, "1", True):

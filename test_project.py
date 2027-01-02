@@ -22,6 +22,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import live
 import project
 import publisher
 import safety
@@ -215,6 +216,7 @@ class ProjectTests(unittest.TestCase):
         self.github, self.said, self.prompts = ProjectGitHub(), [], []
         self.docker = FakeDocker()
         self.looks, self.look_prompts = [], []  # What the design check answers.
+        self.asked = {}  # Role: model, reservation and whether a retry fits.
 
     def intake(self):
         problems = publisher.intake(
@@ -248,8 +250,12 @@ class ProjectTests(unittest.TestCase):
                 target.write_bytes(text.encode())
             return 300
 
-        def ask(model, prompt, purse, label, picture=None, until=None):
+        def ask(
+            model, prompt, purse, label, picture=None, until=None, reserve=0, fits=None
+        ):
             self.assertGreater(until, 0)  # When the hour of the job ends.
+            role = label.split(":")[1]
+            self.asked[role] = model, reserve, fits(0), fits(1_200_000)
             if picture:
                 self.assertEqual(model, "mistralai/mistral-5-flash")
                 self.assertEqual(picture.read_bytes(), b"picture")
@@ -272,7 +278,7 @@ class ProjectTests(unittest.TestCase):
             reply = waiting.pop(0)
             if isinstance(reply, Exception):
                 raise reply
-            return Reply(reply, 100, 1.0)
+            return reply if isinstance(reply, Reply) else Reply(reply, 100, 1.0)
 
         with patch("builtins.print"):
             done = worker.run_next(
@@ -343,6 +349,7 @@ class ProjectTests(unittest.TestCase):
             "phone, by an AI model | nothing broken found |",
             "| Extra tests by a second AI model | 3 passed |",
             "Corrections used: 0 of 2. Estimated model cost: US$0.0006.",
+            "new paid job, normally at most US$1.50, and the new version",
         ):
             self.assertIn(text, body)
         self.assertNotIn("May change", body)
@@ -1383,6 +1390,7 @@ class ProjectTests(unittest.TestCase):
             ({"changes": {"tests/unit": "x"}}, "replace a file or folder"),
             ({"notes": ["`x`"]}, "remarks"),
             ({"spent": -1}, "cost"),
+            ({"spent": 3_000_001}, "cost"),
             ({"preview": 8090}, "the preview is not usable"),
         ):
             found.write_text(json.dumps(good | change), encoding="utf-8")
@@ -1954,9 +1962,109 @@ class ProjectTests(unittest.TestCase):
         self.assertIn(publisher.STOPS["limit"][0], self.stopped())
         self.setUp()
         self.intake()
-        with patch.object(project, "BUDGET", project.AGENT_RESERVE):
-            self.assertFalse(self.work(NEW, replies=()))
+        # Enough for the developer and the cheap roles, but not for the expensive review.
+        with patch.object(project, "BUDGET", project.RESERVES["review"]):
+            self.assertFalse(self.work(NEW, replies=(WRITTEN,)))
+        self.assertNotIn("review", self.asked)
         self.assertIn(publisher.STOPS["limit"][0], self.stopped())
+
+    def test_models_and_reservations_of_a_project_job(self):
+        self.intake()
+        self.assertTrue(self.work(NEW))
+        flash = "mistralai/mistral-5-flash"
+        wanted = {
+            "look": (flash, project.RESERVE, True, True),
+            "qa": (flash, project.RESERVE, True, True),
+            "review": ("openai/gpt-6.3-astra", 400_000, True, False),
+        }
+        self.assertEqual(self.asked, wanted)
+        # The module jobs of the pilot keep their cheap reviewer.
+        self.assertEqual(live.MODELS["review"], "anthropic/claude-haiku-5.5")
+        roles = ("developer", "qa", "review")
+        makers = {project.MODELS[role].split("/")[0] for role in roles}
+        self.assertEqual(len(makers), 3)
+
+    def test_explanation_of_a_stop_stays_cheap(self):
+        self.intake()
+        unmet = "corrections", "The tests fail.", "report"
+        self.assertTrue(project.UNMET.fullmatch(unmet[1]))
+        with patch.object(project.Job, "judge", lambda *_: unmet):
+            edits = [NEW | {"src/lib/shop.ts": f"{n}\n"} for n in range(3)]
+            self.assertFalse(self.work(*edits, replies=({"reason": "Because."},)))
+        model, reserve, *_ = self.asked["reason"]
+        self.assertEqual((model, reserve), (live.MODELS["review"], project.RESERVE))
+
+    def test_three_reviews_fit_into_the_limit_and_are_accepted(self):
+        self.intake()
+        doubt = {"verdict": "block", "notes": ["The limit is wrong."]}
+        edits = [
+            NEW | {"src/lib/shop.ts": f"export const a = {n};\n"} for n in (2, 3, 4)
+        ]
+        replies = [Reply(reply, 365_000, 1.0) for reply in (doubt, doubt, PASS)]
+        self.assertTrue(self.work(*edits, replies=(WRITTEN, *replies)))
+        self.assertEqual(self.deliver(), 0, self.said)
+        body = next(d["body"] for p, d in self.github.posts if p == "pulls")
+        self.assertIn("Estimated model cost: US$1.09", body)
+
+    def test_owner_reads_the_limit_of_this_kind_of_job(self):
+        def price(budget):
+            return f"US${budget / 1_000_000:.2f}"
+
+        self.assertEqual(publisher.PRICE, price(live.BUDGET))
+        self.assertEqual(publisher.CHANGE_PRICE, price(project.BUDGET))
+        (path,) = self.intake()
+        job = json.loads(path.read_text(encoding="utf-8"))
+        self.assertFalse(self.work(RuntimeError("x"), replies=()))
+        (found,) = self.dirs["outbox"].glob("*.json")
+        result = json.loads(found.read_text(encoding="utf-8"))
+        told = 0
+        for why in publisher.STOPS:
+            for more in ({}, {"pull": 6, "head": "a" * 40}):
+                with self.subTest(why, more=more):
+                    answer = result | {"why": why, "note": "", "head": more.get("head")}
+                    body = publisher.explain(job | more, answer)
+                    self.assertNotIn(publisher.PRICE, body)
+                    told += publisher.CHANGE_PRICE in body
+        self.assertGreater(told, len(publisher.STOPS))
+
+    def test_real_projects_have_a_ledger_of_their_own(self):
+        practice = publisher.Project("a", "x/a", 1, True)
+        real = publisher.Project("b", "x/b", 2, True, real=True)
+        ledger = self.root / "ledger.sqlite"
+        worker.purse_for(practice, ledger).settle(
+            worker.purse_for(practice, ledger).reserve("1:qa", 100), 70
+        )
+        self.assertEqual(worker.purse_for(practice, ledger).spent(), 70)
+        purse = worker.purse_for(real, ledger)
+        self.assertEqual(purse.spent(), 0)
+        purse.reserve("1:qa", 9_900_000)  # The owner's limit is US$10 for all of them.
+        other = publisher.Project("c", "x/c", 3, True, real=True)
+        with self.assertRaises(project.OverBudget):
+            worker.purse_for(other, ledger).reserve("1:qa", 1)
+        self.assertEqual(worker.purse_for(practice, ledger).spent(), 70)
+        self.assertFalse(any(place.real for place in publisher.PROJECTS))
+
+    def test_worker_pays_each_project_from_its_ledger(self):
+        places = (
+            publisher.Project("a", "x/a", 1, True),
+            publisher.Project("b", "x/b", 2, True, real=True),
+        )
+        lock = SimpleNamespace(LOCK_EX=1, LOCK_NB=2, flock=lambda *_: None)
+        paid = []
+        with (
+            patch.dict(sys.modules, {"fcntl": lock}),
+            patch.object(worker, "PROJECTS", places),
+            patch.object(worker, "run_next", lambda *a, **_: paid.append(a[3].path)),
+            patch.object(worker.signal, "signal"),
+            patch.object(live, "docker"),
+            patch.object(project, "sweep"),
+            patch.object(project, "expire"),
+        ):
+            state, ledger = self.root / "jobs", self.root / "ledger.sqlite"
+            worker.main("image", self.root, state, ledger)
+        self.assertEqual(
+            [Path(path).name for path in paid], ["ledger.sqlite", "real.sqlite"]
+        )
 
     def test_interrupted_job_is_not_paid_twice(self):
         (path,) = self.intake()

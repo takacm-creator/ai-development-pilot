@@ -41,6 +41,8 @@ KINDS = {
     "refused": "Refused",
     "error": "Stopped with an error",
 }
+# What a new job normally costs at most: BUDGET in live.py and in project.py.
+PRICE, CHANGE_PRICE = "US$0.40", "US$1.50"
 RETRY = (
     "To try again, change the text of this issue, for example by making a rule more"
     " precise. That starts a new paid job, normally at most US$0.40."
@@ -159,7 +161,7 @@ EDITED = "a comment was edited by another person. Delete it and write a new one"
 # The package lists and the accepted passwords are read from the approved commit.
 REPAIR = (
     "If the place is in your comment or in the issue, edit it there. That starts a new paid job,"
-    " normally at most US$0.40. A real password must be changed first, because GitHub"
+    " normally at most US$1.50. A real password must be changed first, because GitHub"
     " keeps earlier versions. If the place is in a file or a package, this pull request"
     " cannot be repaired: correct it in the main version of the project, close this pull"
     " request and copy your `Change:` comments into the issue. The AI team then starts"
@@ -176,6 +178,7 @@ class Project:
     id: int
     change: bool = False  # True: jobs change the existing project.
     preview: int = 0  # Port of the server where the owner can look at the result.
+    real: bool = False  # True: paid from the owner's limit for real projects.
 
 
 PROJECTS = (
@@ -800,7 +803,8 @@ def finished(result, candidate, gates):
     require(result.get("passed") == passed, "a gate is missing for these files")
     corrections, cost = result.get("corrections"), result.get("spent")
     require(type(corrections) is int and 0 <= corrections <= 2, "corrections")
-    require(type(cost) is int and 0 <= cost <= 1_000_000, "cost")
+    # Only a check for nonsense: a paid result must not be lost for its price.
+    require(type(cost) is int and 0 <= cost <= 3_000_000, "cost")
     notes = result.get("notes")
     require(
         isinstance(notes, list)
@@ -1131,7 +1135,7 @@ def describe_change(job, result):
         (
             "If the result is what you asked for, merge. If not, write a comment below"
             " that starts with `Change:` and say what should be different. That starts a"
-            " new paid job, normally at most US$0.40, and the new version appears here."
+            " new paid job, normally at most US$1.50, and the new version appears here."
             " If you do not want the change at all, close this pull request."
         ),
     ]
@@ -1198,6 +1202,8 @@ def explain(job, result):
     require(isinstance(why, str) and why in STOPS, "unknown reason")
     require(note == "" or plain(note, 300), "the remark is not usable")
     cause, advice = STOPS[why]
+    if "paths" in job:  # It changes a project.
+        advice = advice.replace(PRICE, CHANGE_PRICE)
     label = "Its remark" if why in ("doubt", "look") else "Detail"
     remark = f"\n\n{label}: `{note}`" if note else ""
     if "pull" in job:
