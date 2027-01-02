@@ -24,6 +24,15 @@ from models import Purse
 from publisher import PROJECTS, Refused, table
 from workflow import GATES, Blocked, failed
 
+REAL = 9_900_000  # Micro-USD for all real projects, below the owner's US$10 limit.
+
+
+def purse_for(place, ledger):
+    """The real projects share one ledger. Practice and pilot share the other."""
+    if place.real:
+        return Purse(Path(ledger).with_name("real.sqlite"), REAL)
+    return Purse(ledger, live.CAP)
+
 
 def finished(path, outbox):
     return (outbox / path.name).exists()
@@ -239,7 +248,7 @@ def main(image, exchange, state, ledger):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        purse, runner = Purse(ledger, live.CAP), live.docker(image)
+        runner = live.docker(image)
         # First of all, also while the pilot has jobs waiting.
         changing = [place.folder for place in PROJECTS if place.change]
         for folder in changing:
@@ -260,7 +269,7 @@ def main(image, exchange, state, ledger):
                 folder / "inbox",
                 folder / "outbox",
                 state / place.folder,
-                purse,
+                purse_for(place, ledger),
                 runner,
                 **how,
             )

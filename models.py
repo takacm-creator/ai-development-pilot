@@ -173,8 +173,8 @@ def looked(usage):
     return type(calls) is int and calls > 1 and "vision" not in helpers
 
 
-def once(model, prompt, purse, label, picture=None):
-    ticket = purse.reserve(label, RESERVE)
+def once(model, prompt, purse, label, picture=None, reserve=RESERVE):
+    ticket = purse.reserve(label, reserve)
     with TemporaryDirectory() as empty:
         usage = Path(empty) / "usage.json"
         tools = "vision" if picture else "todo"
@@ -209,18 +209,28 @@ def once(model, prompt, purse, label, picture=None):
     return parse(result.stdout.decode(errors="replace")), cost
 
 
-def ask(model, prompt, purse, label, picture=None, until=math.inf):
+def ask(
+    model,
+    prompt,
+    purse,
+    label,
+    picture=None,
+    until=math.inf,
+    reserve=RESERVE,
+    fits=lambda cost: True,
+):
     """Return one JSON object. Every attempt is charged to the purse.
 
     With a picture, the prompt must tell the model to open it with vision_analyze.
+    `fits` tells whether a second attempt may follow after this cost.
     """
     began, total = time.monotonic(), 0
     for attempt in range(ATTEMPTS):
-        if attempt and time.time() >= until:
+        if attempt and (time.time() >= until or not fits(total)):
             break
         try:
             data, cost = patient(
-                lambda: once(model, prompt, purse, label, picture), until
+                lambda: once(model, prompt, purse, label, picture, reserve), until
             )
         except ModelError as error:
             error.cost = None if error.cost is None else total + error.cost
